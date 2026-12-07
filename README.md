@@ -245,11 +245,11 @@ python bin/publish.py netherdeep
 
 rsync compares against the server directly. scp can't, so the script keeps a record of what it uploaded in the campaign's `.publish_state.json`. If you change files on the server by hand, run with `--full` once. On DreamHost, rsync needs a user with shell access, which you can turn on for the user in the DreamHost panel. For an SFTP-only user, try `--method scp`: OpenSSH 9.0 and later send scp over SFTP.
 
-To publish automatically after each pipeline run, add `python bin/publish.py {campaign}` to the `pipeline_complete` hook in `plugins.json`.
+To publish automatically after each pipeline run, use the plugin hook shown under [Extensibility and Plugins](#extensibility-and-plugins).
 
 ## Extensibility and Plugins
 
-The pipeline supports a **plugin hook system** that allows you to run custom scripts at various stages of the processing pipeline. This enables seamless integration of additional functionality (like AI art generation) without modifying the core codebase.
+The pipeline supports a **plugin hook system** that allows you to run custom scripts at various stages of the processing pipeline. This enables seamless integration of additional functionality (like publishing to your web server) without modifying the core codebase.
 
 ### How Plugins Work
 
@@ -273,14 +273,14 @@ Plugins are defined in the `plugins.json` file in the root directory. It contain
 | `post_recap` | Recap generation completes |
 | `pipeline_complete` | Entire pipeline finishes successfully |
 
-### Example: Art Generation Plugin
+### Example: Publish After Each Run
 
-To run an art generation plugin immediately after summary creation, simply define it in your `plugins.json`:
+To upload the new session and wiki changes to your web server as soon as the pipeline finishes (see [Publishing Updates](#publishing-updates)), define it in your `plugins.json`:
 
 ```json
 {
-  "post_summarize": [
-    "python plugins/generate_art.py --campaign {campaign} --session {session}"
+  "pipeline_complete": [
+    "python bin/publish.py {campaign}"
   ]
 }
 ```
