@@ -188,6 +188,24 @@ def merge_window_segments(segments, offset, core_start, core_end, db):
     return merged
 
 
+def word_timings(segments):
+    """Removes each segment's "_words" and returns them as one list, in transcript order, for
+    transcript_words.json. Times come from the WhisperX alignment; a word it could not align
+    (a number or symbol, say) has no start or end."""
+    words = []
+    for segment in segments:
+        for word in segment.pop("_words", None) or []:
+            entry = {"word": str(word.get("word", "")).strip()}
+            for key in ("start", "end", "score"):
+                if isinstance(word.get(key), (int, float)) and math.isfinite(word[key]):
+                    entry[key] = round(float(word[key]), 3)
+            speaker = word.get("speaker", segment.get("speaker"))
+            if speaker is not None:
+                entry["speaker"] = speaker
+            words.append(entry)
+    return words
+
+
 def transcribe_and_align(audio_path, device, compute_type, checkpoint_dir,
                          db_threshold=-45.0, initial_prompt=None, batch_size=1,
                          model_name="large-v3", window_seconds=300, resume=False):
@@ -446,7 +464,8 @@ def process_pipeline(input_path, campaign_name, session_num, db_threshold=-45.0,
                         "confidence": round(avg_confidence, 3),
                         "db": seg.get("db", -100.0),
                         "clarity": seg.get("clarity", 0.0)
-                    }
+                    },
+                    "_words": words,
                 })
         print(f"⚠️ Multi-track transcription complete. ({time.time() - multi_track_start_time:.2f}s)")
         raw_segments.sort(key=lambda x: x.get("transcription_metrics", {}).get("start", 0.0))
@@ -532,8 +551,11 @@ def process_pipeline(input_path, campaign_name, session_num, db_threshold=-45.0,
                     "db": seg.get("db", -100.0),
                     "clarity": seg.get("clarity", 0.0),
                     "confidence": round(avg_confidence, 3)
-                }
+                },
+                "_words": words,
             })
+
+    words = word_timings(processed_transcript)
 
     # Check misspellings before writing
     import re
@@ -558,6 +580,8 @@ def process_pipeline(input_path, campaign_name, session_num, db_threshold=-45.0,
 
         for seg in processed_transcript:
             seg["text"] = pattern.sub(replace_match, seg["text"])
+        for word in words:      # one-word misspellings only: a word list can't fix "nether deep"
+            word["word"] = pattern.sub(replace_match, word["word"])
 
     session_manifest={
         "session_file": os.path.abspath(input_path),
@@ -573,6 +597,10 @@ def process_pipeline(input_path, campaign_name, session_num, db_threshold=-45.0,
 
     with open(output_json_path, "w", encoding="utf-8") as f:
         json.dump(session_manifest, f, indent=4, ensure_ascii=False)
+
+    # Word timings, for editing inside a line. Kept out of transcript.json, which later steps read whole.
+    with open(os.path.join(target_dir, "transcript_words.json"), "w", encoding="utf-8") as f:
+        json.dump({"session_file": os.path.abspath(input_path), "words": words}, f, ensure_ascii=False)
 
     # Finally, write the updated session_info to preserve length
     with open(session_info_path, "w", encoding="utf-8") as f:
