@@ -8,6 +8,7 @@ import sys
 import threading
 
 from utils import get_api_client, animate_spinner
+from transcript_text import cast_list, format_timestamp, load_registry, segment_times, speaker_labeler
 
 # --- 🛠️ DATA PARSERS ---
 def load_session_file(path):
@@ -17,14 +18,46 @@ def load_session_file(path):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
-def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2.5", extra_instructions=None):
+def transcript_line(seg, label):
+    """One transcript line for the LLM: H:MM:SS start, speaker label, annotation scores, text."""
+    meta = seg.get("meta_metrics", {})
+    metadata = []
+    if "emotions" in meta and meta["emotions"]:
+        # Sort emotions by weight descending and get top 2
+        sorted_emotions = sorted(meta["emotions"].items(), key=lambda x: x[1], reverse=True)
+        top_emotions = ", ".join([e[0] for e in sorted_emotions[:2]])
+        metadata.append(f"Emotions: {top_emotions}")
+    if "drama" in meta:
+        metadata.append(f"Drama: {meta['drama']}")
+    if "humor" in meta:
+        metadata.append(f"Humor: {meta['humor']}")
+    if "in_character" in meta:
+        metadata.append(f"In-Character: {meta['in_character']}")
+    if "surprisal" in meta:
+        metadata.append(f"Surprisal: {meta['surprisal']}")
+
+    meta_str = f" ({' | '.join(metadata)})" if metadata else ""
+    start_time, _ = segment_times(seg)
+    return f"[{format_timestamp(start_time)}] {label(seg.get('speaker'))}{meta_str}: {seg.get('text', '')}"
+
+def cast_context(registry):
+    """Who plays whom, and how the transcript labels them, for the top of a payload."""
+    cast = cast_list(registry)
+    if not cast:
+        return ""
+    return (f"Players:\n{cast}\n\nTranscript lines are labelled \"Player (Character)\", or \"Player (DM)\" "
+            "for the Dungeon Master. Refer to player characters by their character names, and to the "
+            "Dungeon Master's lines by the NPC being voiced.\n\n")
+
+def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2.5", extra_instructions=None, registry=None):
     transcript = session_data["transcript"]
-    
+    registry = registry or {}
+    label = speaker_labeler(session_data.get("speaker_identities") or {}, registry)
+    players_info = cast_context(registry)
+
     # We provide the FULL lexicon down to the LLM agent for plot alignment
     # (NPCs, Locations, Items, etc.) so it can accurately recognize lore!
     registry_info = json.dumps(session_data.get("campaign_metadata", {}).get("reference_lexicon", []), indent=2)
-
-    # Note: Diarization and Speaker Identity mapping has been moved to transcribe.py
 
     # If an API URL is specified, we assume it's a large model capable of one-shotting the transcript
     is_remote = getattr(args, 'api_url', getattr(client, 'base_url', None) and "11434" not in str(getattr(client, 'base_url', '')))
@@ -32,37 +65,15 @@ def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2
     if is_remote:
         # --- PHASE 1/2: ONE-SHOT FULL TRANSCRIPT SUMMARY (REMOTE) ---
         print(f"\n🗺️  [Phase 1] Sending full transcript for one-shot synthesis...")
-        full_transcript_lines = []
-        for seg in transcript:
-            # Check for metadata metrics
-            meta = seg.get("meta_metrics", {})
-            metadata = []
-            if "emotions" in meta and meta["emotions"]:
-                # Sort emotions by weight descending and get top 2
-                sorted_emotions = sorted(meta["emotions"].items(), key=lambda x: x[1], reverse=True)
-                top_emotions = ", ".join([e[0] for e in sorted_emotions[:2]])
-                metadata.append(f"Emotions: {top_emotions}")
-            if "drama" in meta:
-                metadata.append(f"Drama: {meta['drama']}")
-            if "humor" in meta:
-                metadata.append(f"Humor: {meta['humor']}")
-            if "in_character" in meta:
-                metadata.append(f"In-Character: {meta['in_character']}")
-            if "surprisal" in meta:
-                metadata.append(f"Surprisal: {meta['surprisal']}")
-                
-            meta_str = f" ({' | '.join(metadata)})" if metadata else ""
-            start_time = seg.get("transcription_metrics", {}).get("start", 0)
-            full_transcript_lines.append(f"[{start_time}s] {seg.get('speaker', 'UNKNOWN_SPEAKER')}{meta_str}: {seg.get('text', '')}")
-        transcript_text = "\n".join(full_transcript_lines)
-        
+        transcript_text = "\n".join(transcript_line(seg, label) for seg in transcript)
+
         with open("prompts/chronicler.txt", "r", encoding="utf-8") as f:
             master_reduce_prompt_template = f.read()
 
         if extra_instructions:
             master_reduce_prompt_template += f"\n\nAdditional special instructions from the user to follow: {extra_instructions}"
 
-        master_payload = f"Session Metadata:\n{json.dumps(session_metadata, indent=2)}\n\nCampaign Context:\n{registry_info}\n\nTranscript:\n{transcript_text}"
+        master_payload = f"Session Metadata:\n{json.dumps(session_metadata, indent=2)}\n\n{players_info}Campaign Context:\n{registry_info}\n\nTranscript:\n{transcript_text}"
 
         stop_reduce = threading.Event()
         reduce_spinner = threading.Thread(target=animate_spinner, args=(stop_reduce, "Compiling and structuring master markdown matrix in one shot..."))
@@ -88,31 +99,12 @@ def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2
     chunk_duration = 900 
     chunks = []
     current_chunk = []
-    chunk_start_time = transcript[0].get("transcription_metrics", {}).get("start", 0) if transcript else 0
+    chunk_start_time = segment_times(transcript[0])[0] if transcript else 0
 
     for seg in transcript:
-        # Build metadata string
-        meta = seg.get("meta_metrics", {})
-        metadata = []
-        if "emotions" in meta and meta["emotions"]:
-            # Sort emotions by weight descending and get top 2
-            sorted_emotions = sorted(meta["emotions"].items(), key=lambda x: x[1], reverse=True)
-            top_emotions = ", ".join([e[0] for e in sorted_emotions[:2]])
-            metadata.append(f"Emotions: {top_emotions}")
-        if "drama" in meta:
-            metadata.append(f"Drama: {meta['drama']}")
-        if "humor" in meta:
-            metadata.append(f"Humor: {meta['humor']}")
-        if "in_character" in meta:
-            metadata.append(f"In-Character: {meta['in_character']}")
-        if "surprisal" in meta:
-            metadata.append(f"Surprisal: {meta['surprisal']}")
-            
-        meta_str = f" ({' | '.join(metadata)})" if metadata else ""
-        start_time = seg.get("transcription_metrics", {}).get("start", 0)
-        end_time = seg.get("transcription_metrics", {}).get("end", 0)
-        current_chunk.append(f"[{start_time}s] {seg.get('speaker', 'UNKNOWN_SPEAKER')}{meta_str}: {seg.get('text', '')}")
-        
+        _, end_time = segment_times(seg)
+        current_chunk.append(transcript_line(seg, label))
+
         if end_time - chunk_start_time >= chunk_duration:
             chunks.append("\n".join(current_chunk))
             current_chunk = []
@@ -134,7 +126,7 @@ def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2
         chapter_num = i + 1
         print(f"   🎬 Processing Segment {chapter_num}/{len(chunks)}...")
         
-        chunk_payload = f"Campaign Context:\n{registry_info}\n\nTranscript Section (Segment {chapter_num}):\n{chunk_text}\n"
+        chunk_payload = f"{players_info}Campaign Context:\n{registry_info}\n\nTranscript Section (Segment {chapter_num}):\n{chunk_text}\n"
 
         stop_chunk = threading.Event()
         chunk_spinner = threading.Thread(target=animate_spinner, args=(stop_chunk, f"Model processing segment {chapter_num}..."))
@@ -176,7 +168,7 @@ def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2
         model=model_name,
         messages=[
             {"role": "system", "content": master_reduce_prompt_template},
-            {"role": "user", "content": f"Session Metadata:\n{json.dumps(session_metadata, indent=2)}"},
+            {"role": "user", "content": f"Session Metadata:\n{json.dumps(session_metadata, indent=2)}\n\n{players_info}".rstrip()},
             {"role": "user", "content": master_payload}
         ]
     )
@@ -244,7 +236,8 @@ if __name__ == "__main__":
     
     client = get_api_client(api_url=args.api_url, api_key=args.api_key)
     
-    markdown_report = run_analysis_agent(data, metadata, client, model_name=args.model, extra_instructions=args.instructions)
+    markdown_report = run_analysis_agent(data, metadata, client, model_name=args.model, extra_instructions=args.instructions,
+                                         registry=load_registry(args.campaign))
     
     media_url = metadata.get("media_url")
     if media_url:

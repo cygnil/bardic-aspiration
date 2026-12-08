@@ -144,6 +144,30 @@ class TranscriptionTests(unittest.TestCase):
             gated, _ = self.namespace["load_audio_window"](audio_path, 1, 1, 0)
             self.assertTrue(np.all(gated == 0))
             self.assertEqual(len(db), len(audio))
+            kept, _ = self.namespace["load_audio_window"](audio_path, 1, 1, -45)
+            np.testing.assert_array_equal(kept, audio)
+
+    def test_gate_keeps_speech_whole_and_silences_quiet_stretches(self):
+        gate = self.namespace["gate_quiet_frames"]
+        rate = 16000
+        time = np.arange(rate) / rate
+        tone = (0.1 * np.sin(2 * np.pi * 220 * time)).astype(np.float32)   # about -23 dBFS RMS
+        hiss = (0.0005 * np.sin(2 * np.pi * 3000 * time)).astype(np.float32)  # about -69 dBFS RMS
+        audio = np.concatenate([hiss, tone, hiss, np.zeros(100, dtype=np.float32)])
+        original = audio.copy()
+        gated = gate(audio, -45.0)
+        self.assertIs(gated, audio)
+        # Every sample of the tone survives, including the near-zero ones around each crossing,
+        # which a sample-by-sample gate would silence.
+        np.testing.assert_array_equal(gated[rate:2 * rate], original[rate:2 * rate])
+        self.assertGreater(int(np.sum((np.abs(original[rate:2 * rate]) < 0.0056) & (original[rate:2 * rate] != 0))), 0)
+        # The quiet stretches are silenced, apart from the 200 ms either side of the tone.
+        margin = 10 * 320
+        self.assertTrue(np.all(gated[:rate - margin] == 0))
+        np.testing.assert_array_equal(gated[rate - margin:rate], original[rate - margin:rate])
+        np.testing.assert_array_equal(gated[2 * rate:2 * rate + margin], original[2 * rate:2 * rate + margin])
+        self.assertTrue(np.all(gated[2 * rate + margin:] == 0))
+        self.assertEqual(len(gate(np.ones(100, dtype=np.float32), -45.0)), 100)
 
 
 if __name__ == "__main__":

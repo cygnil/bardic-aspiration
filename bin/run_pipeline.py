@@ -84,6 +84,29 @@ def fire_hook(hook_name: str, campaign: str, session_num: int) -> None:
         print(f"🔌 Triggering Hook '{hook_name}' -> {cmd_args[0]}")
         run_command(cmd_args, f"Plugin Event: {hook_name}")
 
+def read_defaults() -> dict:
+    try:
+        with open(BASE_DIR / "defaults.json", "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+def step_llm_flags(args, explicit: set[str], step_defaults: dict, local_model: str) -> list[str]:
+    """The -u/-k/-m flags (or --local) to pass an LLM step. A flag typed on the run_pipeline command
+    line goes to every step. Otherwise a step keeps its own defaults.json entry for that flag, and a
+    step without one gets run_pipeline's value. With --local, steps get the model typed here or the
+    built-in local default, never a remote model name from defaults.json."""
+    if args.local:
+        return ["--local", "-m", args.model if explicit & {"-m", "--model"} else local_model]
+    flags = []
+    for short, long, value in (("-u", "--api-url", args.api_url), ("-k", "--api-key", args.api_key), ("-m", "--model", args.model)):
+        if value is None:
+            continue
+        has_own_default = short in step_defaults or long in step_defaults
+        if explicit & {short, long} or not has_own_default:
+            flags += [short, str(value)]
+    return flags
+
 # --- 🎮 RUNTIME CLI ---
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="D&D Post-Session Master Orchestration Pipeline.")
@@ -91,8 +114,8 @@ if __name__ == "__main__":
     parser.add_argument("campaign", help="Name of the campaign (e.g. 'netherdeep')")
     parser.add_argument("session", type=int, help="Session number (e.g. 1)")
     parser.add_argument("-l", "--length", type=int, default=90, help="Target audio recap length in seconds (default: 90).")
-    parser.add_argument("-m", "--model", default="qwen2.5", help="Target model engine (default: qwen2.5).")
-    parser.add_argument("-u", "--api-url", help="API URL for remote inference (e.g., https://api.openai.com/v1).")
+    parser.add_argument("-m", "--model", default="qwen2.5", help="Model for the LLM steps (default: qwen2.5). Typed here, it overrides every step; from defaults.json, it only applies to steps without a model of their own there.")
+    parser.add_argument("-u", "--api-url", help="API URL for remote inference (e.g., https://api.openai.com/v1). Applies to steps the same way as --model.")
     parser.add_argument("-k", "--api-key", help="API Key for remote inference.")
     parser.add_argument("--local", action="store_true", help="Force local inference (overrides defaults.json remote APIs).")
     parser.add_argument("-n", "--next", action="store_true", help="Peek at session_num + 1 recap summary to target foreshadowing.")
@@ -100,12 +123,18 @@ if __name__ == "__main__":
     parser.add_argument("--info", type=str, help="Optional raw JSON string of extra session metadata to inject.")
     parser.add_argument("-t", "--match-threshold", type=float, default=0.55, help="Match confidence threshold for biometric matching (default: 0.55)")
     from utils import apply_defaults
+    # Flags typed on the command line, before apply_defaults adds those from defaults.json
+    explicit = {token.split("=", 1)[0] for token in sys.argv[1:] if token.startswith("-")}
     apply_defaults(parser, 'run_pipeline.py')
     args = parser.parse_args()
 
     if args.local:
         args.api_url = None
         args.api_key = None
+
+    all_defaults = read_defaults()
+    def llm_flags(script: str) -> list[str]:
+        return step_llm_flags(args, explicit, all_defaults.get(script, {}), parser.get_default("model"))
 
     campaign = args.campaign
     session_num = args.session
@@ -138,7 +167,7 @@ if __name__ == "__main__":
 
     # --- STEP 4: DIARIZE ---
     if 4 not in args.skip:
-        diarize_cmd = [ENV_PYTHON, "bin/diarize.py", campaign, str(session_num)]
+        diarize_cmd = [ENV_PYTHON, "bin/diarize.py", campaign, str(session_num)] + llm_flags("diarize.py")
         run_command(diarize_cmd, "Scribe Identity Resolution")
     fire_hook("post_diarize", campaign, session_num)
     
@@ -156,19 +185,13 @@ if __name__ == "__main__":
 
     # --- STEP 7: ANALYZE / SUMMARIZE ---
     if 7 not in args.skip:
-        summarize_cmd = [ENV_PYTHON, "bin/summarize.py", campaign, str(session_num)]
-        if args.api_url: summarize_cmd.extend(["-u", args.api_url])
-        if args.api_key: summarize_cmd.extend(["-k", args.api_key])
-        if args.model: summarize_cmd.extend(["-m", args.model])
+        summarize_cmd = [ENV_PYTHON, "bin/summarize.py", campaign, str(session_num)] + llm_flags("summarize.py")
         run_command(summarize_cmd, "LLM Context Mapping & Session Summary Synthesis")
     fire_hook("post_summarize", campaign, session_num)
     
     # --- STEP 8: UPDATE WIKI ---
     if 8 not in args.skip:
-        wiki_cmd = [ENV_PYTHON, "bin/update_wiki.py", campaign, str(session_num)]
-        if args.api_url: wiki_cmd.extend(["-u", args.api_url])
-        if args.api_key: wiki_cmd.extend(["-k", args.api_key])
-        if args.model: wiki_cmd.extend(["-m", args.model])
+        wiki_cmd = [ENV_PYTHON, "bin/update_wiki.py", campaign, str(session_num)] + llm_flags("update_wiki.py")
         run_command(wiki_cmd, "Librarian Automated Entity Tracking")
     fire_hook("post_update_wiki", campaign, session_num)
 
@@ -183,10 +206,7 @@ if __name__ == "__main__":
         recap_cmd = [
             ENV_PYTHON, "bin/recap.py", campaign, str(session_num),
             "-l", str(args.length)
-        ]
-        if args.api_url: recap_cmd.extend(["-u", args.api_url])
-        if args.api_key: recap_cmd.extend(["-k", args.api_key])
-        if args.model: recap_cmd.extend(["-m", args.model])
+        ] + llm_flags("recap.py")
         if args.next: recap_cmd.append("--next")
         
         run_command(recap_cmd, "Pydub Cinematic Audio Recap Splicing")

@@ -131,6 +131,25 @@ def load_transcription_model(model_name, device, compute_type, initial_prompt):
     return model, "cpu", "int8"
 
 
+def gate_quiet_frames(audio, db_threshold, frame=320, hold=10):
+    """Silences stretches quieter than db_threshold (RMS dBFS over frames of `frame` samples, 20 ms
+    at 16 kHz), keeping `hold` frames (200 ms) either side of louder ones so word onsets and tails
+    survive. Gating sample by sample instead would zero every quiet sample inside speech too,
+    distorting it. Modifies and returns `audio`."""
+    count = len(audio) // frame
+    if count == 0:
+        return audio
+    frames = audio[:count * frame].reshape(count, frame)
+    rms_db = 10 * np.log10(np.maximum(np.mean(frames ** 2, axis=1), 1e-20))
+    loud = rms_db >= db_threshold
+    if hold:
+        loud = np.convolve(loud.astype(np.int32), np.ones(2 * hold + 1, dtype=np.int32), mode="same") > 0
+    frames[~loud] = 0.0
+    if not loud[-1]:
+        audio[count * frame:] = 0.0
+    return audio
+
+
 def load_audio_window(audio_path, start, duration, db_threshold):
     result = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start), "-i", audio_path,
@@ -140,7 +159,7 @@ def load_audio_window(audio_path, start, duration, db_threshold):
     audio = np.frombuffer(result.stdout, dtype="<f4").copy()
     db = 20 * np.log10(np.maximum(np.abs(audio), 1e-10))
     if db_threshold is not None:
-        audio[db < db_threshold] = 0.0
+        gate_quiet_frames(audio, db_threshold)
     return audio, db
 
 
@@ -200,7 +219,8 @@ def transcribe_and_align(audio_path, device, compute_type, checkpoint_dir,
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError(f"Invalid audio duration for {audio_path}: {duration}")
     source = os.stat(audio_path)
-    identity = [1, os.path.abspath(audio_path), source.st_size, source.st_mtime_ns,
+    # The leading version changes whenever the audio given to Whisper changes (2: frame-based gate)
+    identity = [2, os.path.abspath(audio_path), source.st_size, source.st_mtime_ns,
                 db_threshold, initial_prompt, model_name, window_seconds]
     cache_key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     track_dir = os.path.join(checkpoint_dir, cache_key)
@@ -598,7 +618,7 @@ if __name__ == "__main__":
     parser.add_argument("input_path", help="Target .mp3 file, directory of stems, or URL to a video/audio.")
     parser.add_argument("campaign_name", help="Name of the campaign this sequence belongs to.")
     parser.add_argument("session_num", type=int, help="Chronological sequence ID of the session.")
-    parser.add_argument("--db-threshold", type=float, default=-45.0, help="VAD noise floor threshold (default: -45.0).")
+    parser.add_argument("--db-threshold", type=float, default=-45.0, help="Silence stretches quieter than this many dBFS (RMS over 20 ms) before transcribing (default: -45.0).")
     parser.add_argument("--dedup", "-d", action="store_true", help="Deduplicate microphone bleed across multi-track processing based on peak dB comparison.")
     parser.add_argument("--force", "-f", action="store_true", help="Bypass cached files and force execution.")
     parser.add_argument("--details", type=str)
