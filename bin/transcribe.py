@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 from utils import animate_spinner
+from campaign_context import wiki_names
 from word_timings import word_timings
 import argparse
 import difflib
@@ -71,11 +72,49 @@ def load_campaign_registry(campaign_dir):
 print("⚡ Loading local configuration assets...")
 secrets = load_secrets()
 HF_TOKEN = secrets.get("HF_TOKEN")
-HOTWORDS = "[laughing], (laughing), [laughter], hahaha, hehehe"
-# Attempt to identify cheering
-HOTWORDS += ", [cheers], (cheering), [applause], woohoo, yay"
-# Attempt to identify yelling
-HOTWORDS += ", [yells], (yelling), [shouts], hey!"
+
+
+def whisper_prompt(registry, wiki_names=(), budget=520):
+    """The names to prime Whisper with, most important first: players and their characters, wiki
+    names (from the latest sessions first, spelled as in the registry where it has them), then the
+    rest of the registry. Whisper keeps only the last 223 tokens of a prompt; names run about 2.6-3
+    characters a token, so the list stops at `budget` characters rather than lose the most important
+    names off the front. To fit more in, it skips keywords with no capital letter (descriptions such
+    as "the river" rather than names) and short forms of a name already listed ("Ayo" after
+    "Ayo Jabe"). Laughter tokens such as "hehehe" are left out: Whisper echoed them back as repeated
+    "hehehe hehehe" lines."""
+    def key(name):
+        return "".join(character for character in name.lower() if character.isalnum())
+
+    def words(name):
+        return "".join(character if character.isalnum() or character == "'" else " " for character in name.lower()).split()
+
+    def registry_names(entry):
+        fields = ("player_name", "character_full_name", "name", "character_short_name")
+        return [entry.get(field) for field in fields] + list(entry.get("keywords", []))
+
+    spelling = {}
+    for entry in registry.get("players", []) + registry.get("entities", []):
+        for name in registry_names(entry):
+            if name and str(name).strip():
+                spelling.setdefault(key(str(name)), str(name).strip())
+    names = [name for player in registry.get("players", []) for name in registry_names(player)]
+    names += [spelling.get(key(str(name)), name) for name in wiki_names]
+    names += [name for entity in registry.get("entities", []) for name in registry_names(entity)]
+
+    chosen, chosen_words, seen, length = [], [], set(), 0
+    for name in names:
+        name = str(name or "").strip()
+        name_words = words(name)
+        if (not key(name) or key(name) in seen or name == name.lower() or length + len(name) + 2 > budget
+                or any(name_words == other[index:index + len(name_words)] for other in chosen_words
+                       for index in range(len(other) - len(name_words) + 1))):
+            continue
+        seen.add(key(name))
+        chosen.append(name)
+        chosen_words.append(name_words)
+        length += len(name) + 2
+    return ", ".join(chosen)
 
 def get_audio_duration(audio_array):
     """Calculates the duration of the whisperx audio array (sampled at 16000Hz)."""
@@ -380,8 +419,8 @@ def process_pipeline(input_path, campaign_name, session_num, db_threshold=-45.0,
         
     # Load Campaign Registry
     REGISTRY = load_campaign_registry(campaign_dir)
-    HOTWORDS = ", ".join([k for e in REGISTRY.get("entities", []) for k in e.get("keywords", [])])
-    HOTWORDS += ", [laughs], (laughing), [laughter], hahaha, hehehe, [cheering], [yelling], [applause]"
+    HOTWORDS = whisper_prompt(REGISTRY, wiki_names(campaign_name))
+    print(f"⚡ Whisper prompt: {HOTWORDS}")
 
     # Ensure the input files are accessible and valid before spending time loading whisper
     def is_valid_audio(file_path):

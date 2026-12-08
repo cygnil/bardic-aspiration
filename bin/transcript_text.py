@@ -24,6 +24,27 @@ def segment_times(segment):
     return float(start), float(end)
 
 
+def merge_turns(segments, max_gap=3.0, max_duration=60.0):
+    """Joins consecutive lines from the same speaker into turns, so the LLM reads one labelled line
+    per turn rather than one per Whisper segment. A pause longer than max_gap seconds, or a turn
+    reaching max_duration seconds, starts a new turn, which keeps turn start times useful as
+    timestamps. Returns dicts with "speaker", "text", "start" and "end"."""
+    turns = []
+    for segment in segments:
+        text = str(segment.get("text", "")).strip()
+        if not text:
+            continue
+        start, end = segment_times(segment)
+        last = turns[-1] if turns else None
+        if (last and last["speaker"] == segment.get("speaker") and start - last["end"] <= max_gap
+                and end - last["start"] <= max_duration):
+            last["text"] += " " + text
+            last["end"] = max(last["end"], end)
+        else:
+            turns.append({"speaker": segment.get("speaker"), "text": text, "start": start, "end": end})
+    return turns
+
+
 def load_registry(campaign):
     """The campaign's campaign_registry.json, or an empty registry if it has none."""
     path = os.path.join("campaigns", campaign, "campaign_registry.json")
@@ -43,7 +64,7 @@ def is_resolved(tag, name):
     return isinstance(name, str) and name.strip().lower() not in UNKNOWN_NAMES and name.strip() != tag
 
 
-def _player_lookup(registry):
+def player_lookup(registry):
     """Maps each player's name and character names, lowercased, to that player's entry."""
     lookup = {}
     for player in registry.get("players", []):
@@ -59,7 +80,7 @@ def speaker_labeler(identities, registry):
     """Returns a function from a segment's speaker tag to the label the LLM sees: "Morgan (Laurus)"
     for a player, "Kit (DM)" for the Dungeon Master, a name missing from the registry as it is, and
     the tag itself while it is unmapped. A multi-track tag that is a player's name maps directly."""
-    players = _player_lookup(registry)
+    players = player_lookup(registry)
 
     def label_for(player):
         name = player["player_name"]
@@ -105,7 +126,7 @@ def merge_speaker_names(identities, proposed, registry):
     keeping every existing match (voice biometrics or manual tagging). A proposed character name
     becomes its player's name; when the registry lists players, a name that isn't one of them
     (an NPC, say) is ignored. Returns the merged map and the tags it filled in."""
-    players = _player_lookup(registry)
+    players = player_lookup(registry)
     merged = dict(identities)
     filled = []
     for tag, name in proposed.items():

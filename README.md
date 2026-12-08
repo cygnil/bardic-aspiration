@@ -155,13 +155,13 @@ python bin/run_pipeline.py /path/to/session.mp3 my_campaign 1 -l 90 --model qwen
 
 The pipeline consists of the following 10 steps. You can pass these numbers to the `--skip` argument to bypass specific stages (e.g., `--skip 1 2 3`):
 
-1. **WhisperX Audio Transcription** (`transcribe.py`): Speech-to-text transcription with alignment.
+1. **WhisperX Audio Transcription** (`transcribe.py`): Speech-to-text transcription with alignment. Whisper is primed with the players' and characters' names, then names from the campaign wiki (from the latest sessions first) and the registry, as many as fit in its prompt.
 2. **Speaker Reference Sample Extraction** (`extract_samples.py`): Extracts audio samples for each detected speaker.
 3. **Pre-Diarization Voice Biometric Mapping** (`match_speakers.py`): Uses PyAnnote voice embeddings to cross-reference extracted samples against actual `.mp3` character profiles located in `campaigns/<campaign>/reference_audio/` and silently resolves their identity mapped dictionary automatically.
 4. **Scribe Identity Resolution** (`diarize.py`): Speaker diarization and identity mapping.
 5. **Zero-Shot Emotional & Contextual Inference** (`annotate.py`): Adds emotional and contextual annotations to the transcript.
 6. **Visual Summary Generation** (`visualize.py`): Generates visual timelines and summaries (e.g., HTML/CSS views).
-7. **LLM Context Mapping & Session Summary Synthesis** (`summarize.py`): AI-driven summary of the session.
+7. **LLM Context Mapping & Session Summary Synthesis** (`summarize.py`): AI-driven summary of the session, written from the transcript with speakers named, the campaign wiki's names and the previous session's summary. Each quote is then checked against the transcript: wrong timestamps and speakers are corrected, quotes that can't be found are removed, and `quote_check.json` in the session folder records what changed.
 8. **Librarian Automated Entity Tracking** (`update_wiki.py`): Updates the campaign wiki with new entities.
 9. **Wiki Markdown Retroactive Entity Linker** (`relink_wiki.py`): Cross-references and links entities across wiki markdowns.
 10. **Pydub Cinematic Audio Recap Splicing** (`recap.py`): Generates the final cinematic audio recap.

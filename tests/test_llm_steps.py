@@ -148,16 +148,24 @@ class StepTests(unittest.TestCase):
         client = FakeClient("# Summary")
         summarize = import_step("summarize", client)
         line = summarize.transcript_line(dict(segment("SPEAKER_01", "To protect your holy balls.", 1722.4),
-                                              meta_metrics={"humor": 0.9}),
+                                              meta_metrics={"humor": 0.9, "surprisal": 7.1}),
                                          tt.speaker_labeler({"SPEAKER_01": "Morgan"}, REGISTRY))
-        self.assertEqual(line, "[0:28:42] Morgan (Laurus) (Humor: 0.9): To protect your holy balls.")
+        self.assertEqual(line, "[0:28:42] Morgan (Laurus): To protect your holy balls.")
         summarize.args = SimpleNamespace(api_url="https://api.example.com/v1")
         data = {"speaker_identities": {"SPEAKER_00": "Kit"}, "campaign_metadata": {"reference_lexicon": []},
-                "transcript": [segment("SPEAKER_00", "You enter the vault.", 3725)]}
-        self.assertEqual(summarize.run_analysis_agent(data, {"title": "Demo"}, client, registry=REGISTRY), "# Summary")
+                "transcript": [segment("SPEAKER_00", "You enter the vault.", 3725, 3727),
+                               segment("SPEAKER_00", "It is dark.", 3728, 3730),
+                               segment("SPEAKER_01", "I light a torch.", 3731)]}
+        previous = (6, "## 2. Session Summary\nThe party reached the vault door.")
+        result = summarize.run_analysis_agent(data, {"title": "Demo"}, client, registry=REGISTRY,
+                                              names=["Moorbounders", "Gloomstone"], previous=previous)
+        self.assertEqual(result, "# Summary")
         payload = client.requests[0]["messages"][1]["content"]
-        self.assertIn("[1:02:05] Kit (DM): You enter the vault.", payload)
+        self.assertIn("[1:02:05] Kit (DM): You enter the vault. It is dark.\n[1:02:11] SPEAKER_01: I light a torch.", payload)
         self.assertIn("- Morgan plays Laurus Bouganvillia Butler, called Laurus", payload)
+        self.assertIn("Names from the campaign wiki (the transcript may misspell them):\nMoorbounders, Gloomstone", payload)
+        self.assertIn("Previously, in session 6", payload)
+        self.assertIn("The party reached the vault door.", payload)
 
     def test_add_to_wiki_sends_only_the_lines_around_each_mention(self):
         lines = [segment("SPEAKER_00", f"Filler line {index}.", index * 10) for index in range(30)]
