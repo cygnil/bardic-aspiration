@@ -8,7 +8,9 @@ import sys
 import threading
 
 from utils import get_api_client, animate_spinner
-from transcript_text import cast_list, format_timestamp, load_registry, segment_times, speaker_labeler
+from campaign_context import previous_summary, wiki_names
+from quote_check import check_quotes
+from transcript_text import cast_list, format_timestamp, load_registry, merge_turns, segment_times, speaker_labeler
 
 # --- 🛠️ DATA PARSERS ---
 def load_session_file(path):
@@ -18,27 +20,21 @@ def load_session_file(path):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
-def transcript_line(seg, label):
-    """One transcript line for the LLM: H:MM:SS start, speaker label, annotation scores, text."""
-    meta = seg.get("meta_metrics", {})
-    metadata = []
-    if "emotions" in meta and meta["emotions"]:
-        # Sort emotions by weight descending and get top 2
-        sorted_emotions = sorted(meta["emotions"].items(), key=lambda x: x[1], reverse=True)
-        top_emotions = ", ".join([e[0] for e in sorted_emotions[:2]])
-        metadata.append(f"Emotions: {top_emotions}")
-    if "drama" in meta:
-        metadata.append(f"Drama: {meta['drama']}")
-    if "humor" in meta:
-        metadata.append(f"Humor: {meta['humor']}")
-    if "in_character" in meta:
-        metadata.append(f"In-Character: {meta['in_character']}")
-    if "surprisal" in meta:
-        metadata.append(f"Surprisal: {meta['surprisal']}")
+def transcript_line(turn, label):
+    """One transcript line for the LLM: H:MM:SS start, speaker label, text. The annotation scores
+    are left out: on real sessions they barely tell lines apart, and they made the input about 60%
+    longer."""
+    start_time, _ = segment_times(turn)
+    return f"[{format_timestamp(start_time)}] {label(turn.get('speaker'))}: {turn.get('text', '')}"
 
-    meta_str = f" ({' | '.join(metadata)})" if metadata else ""
-    start_time, _ = segment_times(seg)
-    return f"[{format_timestamp(start_time)}] {label(seg.get('speaker'))}{meta_str}: {seg.get('text', '')}"
+def continuity_context(names=None, previous=None):
+    """Wiki names and the previous session's summary, for the top of a payload."""
+    parts = []
+    if names:
+        parts.append("Names from the campaign wiki (the transcript may misspell them):\n" + ", ".join(names))
+    if previous and previous[1]:
+        parts.append(f"Previously, in session {previous[0]} (for continuity only; summarize only this session's transcript):\n{previous[1]}")
+    return "".join(f"{part}\n\n" for part in parts)
 
 def cast_context(registry):
     """Who plays whom, and how the transcript labels them, for the top of a payload."""
@@ -49,11 +45,14 @@ def cast_context(registry):
             "for the Dungeon Master. Refer to player characters by their character names, and to the "
             "Dungeon Master's lines by the NPC being voiced.\n\n")
 
-def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2.5", extra_instructions=None, registry=None):
-    transcript = session_data["transcript"]
+def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2.5", extra_instructions=None, registry=None,
+                       names=None, previous=None):
+    transcript = merge_turns(session_data["transcript"])
     registry = registry or {}
     label = speaker_labeler(session_data.get("speaker_identities") or {}, registry)
     players_info = cast_context(registry)
+    names_info = continuity_context(names)
+    continuity_info = continuity_context(names, previous)
 
     # We provide the FULL lexicon down to the LLM agent for plot alignment
     # (NPCs, Locations, Items, etc.) so it can accurately recognize lore!
@@ -73,7 +72,7 @@ def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2
         if extra_instructions:
             master_reduce_prompt_template += f"\n\nAdditional special instructions from the user to follow: {extra_instructions}"
 
-        master_payload = f"Session Metadata:\n{json.dumps(session_metadata, indent=2)}\n\n{players_info}Campaign Context:\n{registry_info}\n\nTranscript:\n{transcript_text}"
+        master_payload = f"Session Metadata:\n{json.dumps(session_metadata, indent=2)}\n\n{players_info}{continuity_info}Campaign Context:\n{registry_info}\n\nTranscript:\n{transcript_text}"
 
         stop_reduce = threading.Event()
         reduce_spinner = threading.Thread(target=animate_spinner, args=(stop_reduce, "Compiling and structuring master markdown matrix in one shot..."))
@@ -126,7 +125,7 @@ def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2
         chapter_num = i + 1
         print(f"   🎬 Processing Segment {chapter_num}/{len(chunks)}...")
         
-        chunk_payload = f"{players_info}Campaign Context:\n{registry_info}\n\nTranscript Section (Segment {chapter_num}):\n{chunk_text}\n"
+        chunk_payload = f"{players_info}{names_info}Campaign Context:\n{registry_info}\n\nTranscript Section (Segment {chapter_num}):\n{chunk_text}\n"
 
         stop_chunk = threading.Event()
         chunk_spinner = threading.Thread(target=animate_spinner, args=(stop_chunk, f"Model processing segment {chapter_num}..."))
@@ -168,7 +167,7 @@ def run_analysis_agent(session_data, session_metadata, client, model_name="qwen2
         model=model_name,
         messages=[
             {"role": "system", "content": master_reduce_prompt_template},
-            {"role": "user", "content": f"Session Metadata:\n{json.dumps(session_metadata, indent=2)}\n\n{players_info}".rstrip()},
+            {"role": "user", "content": f"Session Metadata:\n{json.dumps(session_metadata, indent=2)}\n\n{players_info}{continuity_info}".rstrip()},
             {"role": "user", "content": master_payload}
         ]
     )
@@ -236,9 +235,25 @@ if __name__ == "__main__":
     
     client = get_api_client(api_url=args.api_url, api_key=args.api_key)
     
+    registry = load_registry(args.campaign)
+    previous = previous_summary(args.campaign, args.session)
+    if previous[0] is not None:
+        print(f"📜 Including the summary of session {previous[0]} for continuity.")
     markdown_report = run_analysis_agent(data, metadata, client, model_name=args.model, extra_instructions=args.instructions,
-                                         registry=load_registry(args.campaign))
-    
+                                         registry=registry, names=wiki_names(args.campaign), previous=previous)
+
+    # Check each quote against the transcript before timestamps become links
+    markdown_report, quote_report = check_quotes(markdown_report, data["transcript"], data.get("speaker_identities") or {}, registry)
+    counts = {status: sum(1 for entry in quote_report if entry["status"] == status)
+              for status in ("ok", "retimed", "reattributed", "removed")}
+    print(f"🔍 Quotes checked against the transcript: {counts['ok']} as written, {counts['retimed']} retimed, "
+          f"{counts['reattributed']} reattributed, {counts['removed']} removed (not found).")
+    for entry in quote_report:
+        if entry["status"] != "ok":
+            print(f"   {entry['status']}: \"{entry['quote'][:60]}\" ({entry['note']})")
+    with open(os.path.join(target_dir, "quote_check.json"), "w", encoding="utf-8") as f:
+        json.dump(quote_report, f, indent=2, ensure_ascii=False)
+
     media_url = metadata.get("media_url")
     if media_url:
         time_arg = metadata.get("media_url_timestamp_arg", "t")

@@ -8,7 +8,7 @@ Do not summarize as an AI assistant. You must generate exactly 6 Markdown header
 # (Put the title here, or make up a clever title only if none already exists)
 
 ## 1. Epic & Funny Quotes
-(Review the quotes from the bullet points. Apply strict quality control: only output a quote if it is genuinely laugh-out-loud funny or marks a climatic moment. Discard all transactional, mundane, or boring quotes entirely. Use the surprisal value of a sentence as a rough guide to its suitability as a quote. Prefer to have at least one quote from each player. Find at least two quotes per hour of session. List them with their timestamps in H:mm:ss format. Quotes must list the quote followed by the speaker and then the timestamp: `"Quote text" - Speaker Name (H:mm:ss)`)
+(Review the quotes from the bullet points. Apply strict quality control: only output a quote if it is genuinely laugh-out-loud funny or marks a climatic moment. Discard all transactional, mundane, or boring quotes entirely. Copy each quote word for word from the transcript (filler words like "uh" may be dropped) and give the timestamp of the line it comes from: quotes are checked against the transcript, and any that can't be found there are removed. Prefer to have at least one quote from each player. Find at least two quotes per hour of session. List them with their timestamps in H:mm:ss format. Quotes must list the quote followed by the speaker and then the timestamp: `"Quote text" - Speaker Name (H:mm:ss)`)
 
 ## 2. Session Summary
 (Narrative arc of progression)

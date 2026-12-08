@@ -147,6 +147,23 @@ class TranscriptionTests(unittest.TestCase):
             kept, _ = self.namespace["load_audio_window"](audio_path, 1, 1, -45)
             np.testing.assert_array_equal(kept, audio)
 
+    def test_whisper_prompt_puts_players_first_and_fits_the_budget(self):
+        registry = {
+            "players": [{"player_name": "Kit", "keywords": ["DM"]},
+                        {"player_name": "Morgan", "character_full_name": "Laurus Butler",
+                         "character_short_name": "Laurus", "keywords": ["Laurus", "Labubu"]}],
+            "entities": [{"keywords": ["Nugget", "Betrayer's Rise", "the river"]}],
+        }
+        wiki = ["Moorbounders", "Betrayers Rise", "Aloysia", "Consortium Of The Vermilion Dream"]
+        prompt = self.namespace["whisper_prompt"](registry, wiki)
+        self.assertEqual(prompt, "Kit, DM, Morgan, Laurus Butler, Labubu, Moorbounders, Betrayer's Rise, "
+                                 "Aloysia, Consortium Of The Vermilion Dream, Nugget")
+        short = self.namespace["whisper_prompt"](registry, wiki, budget=60)
+        self.assertLessEqual(len(short), 60)
+        self.assertTrue(short.startswith("Kit, DM, Morgan, Laurus Butler"))
+        self.assertNotIn("Consortium", short)
+        self.assertNotIn("hehehe", prompt)
+
     def test_gate_keeps_speech_whole_and_silences_quiet_stretches(self):
         gate = self.namespace["gate_quiet_frames"]
         rate = 16000
