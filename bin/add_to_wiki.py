@@ -9,6 +9,7 @@ import threading
 import re
 
 from utils import get_api_client, animate_spinner
+from transcript_text import format_timestamp, load_registry, segment_times, speaker_labeler
 
 def get_transcript_path(campaign, session_str):
     return os.path.join("campaigns", campaign, "sessions", session_str, "transcript.json")
@@ -38,23 +39,25 @@ def merge_intervals(intervals, threshold=0):
 
     return merged
 
-def get_text_for_interval(transcript, start, end):
+def get_text_for_interval(transcript, start, end, label=None):
+    """The lines of the transcript that overlap start..end seconds, one per line, each prefixed
+    with its speaker's label."""
+    label = label or (lambda tag: tag or "UNKNOWN_SPEAKER")
     text_blocks = []
-    
+
     # We might have metrics and segments depending on what kind of pipeline ran this
     # Adjust according to how your transcript.json is formatted
     segments = transcript.get("transcript", transcript) # fallback if transcript is just a list
-    
+
     for segment in segments:
         if isinstance(segment, dict):
-            seg_start = segment.get("start", 0)
-            seg_end = segment.get("end", 0)
-            
+            seg_start, seg_end = segment_times(segment)
+
             # If segment overlaps with interval
             if seg_end >= start and seg_start <= end:
-                text_blocks.append(segment.get("text", "").strip())
-            
-    return " ".join(text_blocks)
+                text_blocks.append(f"{label(segment.get('speaker'))}: {segment.get('text', '').strip()}")
+
+    return "\n".join(text_blocks)
 
 def add_to_wiki(campaign, term, window=30, force=False, model_name="qwen2.5", api_url=None, api_key=None):
     start_time = time.time()
@@ -73,7 +76,8 @@ def add_to_wiki(campaign, term, window=30, force=False, model_name="qwen2.5", ap
         sys.exit(0)
         
     term_pattern = re.compile(re.escape(term), re.IGNORECASE)
-    
+    registry = load_registry(campaign)
+
     total_occurrences = 0
     merged_contexts_by_session = {}
     
@@ -93,9 +97,8 @@ def add_to_wiki(campaign, term, window=30, force=False, model_name="qwen2.5", ap
             text = segment.get("text", "")
             if term_pattern.search(text):
                 total_occurrences += 1
-                seg_start = segment.get("start", 0)
-                seg_end = segment.get("end", 0)
-                
+                seg_start, seg_end = segment_times(segment)
+
                 # Create window around this occurrence
                 intervals.append((max(0, seg_start - window), seg_end + window))
                 
@@ -103,11 +106,12 @@ def add_to_wiki(campaign, term, window=30, force=False, model_name="qwen2.5", ap
             # Merge overlapping time windows for this session
             merged = merge_intervals(intervals)
             
+            label = speaker_labeler(transcript.get("speaker_identities") or {}, registry) if isinstance(transcript, dict) else None
             contexts = []
             for start, end in merged:
-                ctx = get_text_for_interval(transcript, start, end)
+                ctx = get_text_for_interval(transcript, start, end, label)
                 if ctx:
-                    contexts.append(f"[{start:.1f}s - {end:.1f}s]: {ctx}")
+                    contexts.append(f"[{format_timestamp(start)} - {format_timestamp(end)}]\n{ctx}")
                     
             if contexts:
                 merged_contexts_by_session[session_str] = contexts

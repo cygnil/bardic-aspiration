@@ -9,6 +9,7 @@ from pydub import AudioSegment
 CROSSFADE_DURATION = 50
 
 from utils import get_api_client, get_wsl_host_ip
+from transcript_text import load_registry, speaker_labeler
 
 # --- DATA LOADING ---
 def load_json(path):
@@ -16,9 +17,10 @@ def load_json(path):
         return json.load(f)
 
 # --- THE DIRECTOR: LLM SCORING ---
-def rank_audio_segments(client, transcript_data, registry, model_name, summary_text, next_session_text, target_length):
+def rank_audio_segments(client, transcript_data, registry, model_name, summary_text, next_session_text, target_length, label=None):
     print(f"🤖 [Agent: Director] Reviewing transcript with '{model_name}' to find cinematic highlights...")
-    
+    label = label or (lambda tag: tag or "UNKNOWN_SPEAKER")
+
     # Compress transcript for payload
     condensed_segments = []
     for idx, s in enumerate(transcript_data["transcript"]):
@@ -30,7 +32,7 @@ def rank_audio_segments(client, transcript_data, registry, model_name, summary_t
              condensed_segments.append({
                  "id": idx, 
                  "duration": round(duration, 1), 
-                 "speaker": s.get("speaker", "UNKNOWN_SPEAKER"), 
+                 "speaker": label(s.get("speaker")),
                  "text": s.get("text", ""),
                  # Include annotations if present
                  "drama": s.get("meta_metrics", {}).get("drama"),
@@ -209,7 +211,8 @@ if __name__ == "__main__":
 
     client = get_api_client(api_url=args.api_url, api_key=args.api_key)
 
-    chosen_ids = rank_audio_segments(client, session_package, registry, args.model, summary_text, next_session_text, args.length)
+    label = speaker_labeler(session_package.get("speaker_identities") or {}, load_registry(args.campaign))
+    chosen_ids = rank_audio_segments(client, session_package, registry, args.model, summary_text, next_session_text, args.length, label)
     
     if not chosen_ids:
         print("❌ LLM director failed to return valid segment IDs.")

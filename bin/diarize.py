@@ -9,6 +9,7 @@ import time
 print("🔄 Diarize Script initializing...")
 
 from utils import get_api_client
+from transcript_text import is_resolved, merge_speaker_names, speaker_labeler
 
 def load_campaign_registry(campaign_dir):
     registry_path = os.path.join(campaign_dir, "campaign_registry.json")
@@ -39,15 +40,25 @@ def run_diarization(campaign_name, session_num, force_overwrite=False, api_url=N
     with open(output_json_path, "r", encoding="utf-8") as f:
          manifest = json.load(f)
          processed_transcript = manifest.get("transcript", [])
-         input_path = manifest.get("session_file", "Unknown Route")
 
     REGISTRY = load_campaign_registry(campaign_dir)
-    
+
+    # Keep what voice biometrics (match_speakers.py) or manual tagging already resolved, and only
+    # ask the Scribe about the rest.
+    identities = dict(manifest.get("speaker_identities") or {})
+    speakers = sorted({str(seg.get("speaker")) for seg in processed_transcript if str(seg.get("speaker", "")).startswith("SPEAKER_")})
+    unmapped = [tag for tag in speakers if not is_resolved(tag, identities.get(tag))]
+    if not unmapped:
+        print("✅ Every speaker is already identified; the Scribe has nothing to resolve.")
+        return
+    print(f"🔎 Already identified: {len(speakers) - len(unmapped)} of {len(speakers)} speakers. Asking the Scribe about {', '.join(unmapped)}.")
+    label = speaker_labeler(identities, REGISTRY)
+
     print("\n🧠 [Agent: Scribe] Connecting for Identity Resolution Phase...")
-    client = get_api_client(api_url=api_url, api_key=api_key) 
-    
+    client = get_api_client(api_url=api_url, api_key=api_key)
+
     snippet_lines = []
-    
+
     total_lines = len(processed_transcript)
     if total_lines > 150:
         chunk_size = 50
@@ -60,16 +71,15 @@ def run_diarization(campaign_name, session_num, force_overwrite=False, api_url=N
         sample_segments = processed_transcript
 
     for seg in sample_segments:
-        snippet_lines.append(f"{seg.get('speaker', 'UNKNOWN_SPEAKER')}: {seg.get('text', '')}")
+        snippet_lines.append(f"{label(seg.get('speaker'))}: {seg.get('text', '')}")
     transcript_snippet = "\n".join(snippet_lines)[:10000]
 
-
-
-
-    try:
-        registry_info = json.dumps(REGISTRY.get("entities", []), indent=2)
-    except Exception as e:
-        registry_info = "[]"
+    # The players are who the tags map to; the NPC list only invites mapping a tag to a character
+    # the Dungeon Master voices.
+    players = [{key: player[key] for key in ("player_name", "type", "character_full_name", "character_short_name")
+                if player.get(key)} for player in REGISTRY.get("players", [])]
+    registry_info = json.dumps(players, indent=2)
+    known = "\n".join(f"- {tag} is {identities[tag]}" for tag in speakers if tag not in unmapped)
 
     try:
         with open("prompts/scribe.txt", "r", encoding="utf-8") as f:
@@ -79,8 +89,11 @@ def run_diarization(campaign_name, session_num, force_overwrite=False, api_url=N
          identity_prompt_template = None
          
     if identity_prompt_template:
-        json_example = "{\n  \"SPEAKER_00\": \"Player Name\",\n  \"...\": \"...\"\n}"
-        identity_payload = f"Cross-reference with Campaign Registry:\n{registry_info}\n\nTranscript Snippet:\n{transcript_snippet}\n\nREQUIREMENTS:\n1. Map every SPEAKER_tag found in the transcript to a character.\n2. If you don't know who is speaking, use \"Unknown\".\n3. ONLY RETURN THIS EXACT JSON FORMAT:\n{json_example}"
+        json_example = "{\n  \"" + unmapped[0] + "\": \"Player Name\",\n  \"...\": \"...\"\n}"
+        known_info = f"Speakers already identified (their lines are labelled with their names):\n{known}\n\n" if known else ""
+        identity_payload = (f"Campaign Registry players:\n{registry_info}\n\n{known_info}Transcript Snippet:\n{transcript_snippet}\n\n"
+                            f"REQUIREMENTS:\n1. Map each of these speaker tags to a player_name from the registry: {', '.join(unmapped)}.\n"
+                            f"2. If you don't know who is speaking, use \"Unknown\".\n3. ONLY RETURN THIS EXACT JSON FORMAT:\n{json_example}")
 
         print("Scribe aligning actor identities...")
         try:
@@ -114,31 +127,23 @@ def run_diarization(campaign_name, session_num, force_overwrite=False, api_url=N
                          val = str(val[0]) if val else 'Unknown'
                      valid_map[key] = str(val)
                      
-            speaker_map = valid_map
-            
-            print(f"👥 AI Resolved Speaker Map:\n{json.dumps(speaker_map, indent=4)}")
-                
+            identities, filled = merge_speaker_names(identities, valid_map, REGISTRY)
+            print(f"👥 AI Resolved Speakers:\n{json.dumps({tag: identities[tag] for tag in filled}, indent=4)}")
+            still_unknown = [tag for tag in unmapped if tag not in filled]
+            if still_unknown:
+                print(f"   Still unidentified: {', '.join(still_unknown)}")
+
         except Exception as e:
-            speaker_map = {}
-            print(f"⚠️ Warning: AI Identity mapping failed. Defaulting to raw/heuristic tags. Details: {e}")
-    else:
-        speaker_map = {}
-    
+            print(f"⚠️ Warning: AI Identity mapping failed. Keeping the identities found so far. Details: {e}")
+
     print(f"✅ Diarization and Identity Resolution complete. ({time.time() - diarization_start_time:.2f}s)")
 
-    session_manifest = {
-        "session_file": os.path.relpath(input_path),
-        "speaker_identities": speaker_map,
-        "campaign_metadata": {
-            "campaign_name": REGISTRY.get("campaign_name", "Unknown Campaign"),
-            "reference_lexicon": REGISTRY.get("entities", [])
-        },
-        "transcript": processed_transcript
-    }
-
+    # Update the identities in place: the rest of the manifest (players, session number, audio path)
+    # is still needed downstream.
+    manifest["speaker_identities"] = identities
     with open(output_json_path, "w", encoding="utf-8") as f:
-        json.dump(session_manifest, f, indent=4, ensure_ascii=False)
-        
+        json.dump(manifest, f, indent=4, ensure_ascii=False)
+
     print(f"🎉 Success! Identity mapping updated in: {output_json_path}")
 
 if __name__ == "__main__":

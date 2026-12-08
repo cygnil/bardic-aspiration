@@ -59,10 +59,13 @@ After running `setup.sh`, you need to configure a few things before running the 
 
 3. **`defaults.json`**: Optional configuration JSON stored securely in the root repository. Defines base default variable mappings applied dynamically against specific tools. Use this to permanently set configuration properties like `--model` or `--api-url` globally instead of manually passing arguments to the CLI every time. 
 
-  Supported arguments vary by script, but commonly include `--model`, `--api-url`, and `--api-key`. CLI arguments provided at runtime will override these defaults. Example structure:
+  Supported arguments vary by script, but commonly include `--model`, `--api-url`, and `--api-key`. CLI arguments provided at runtime will override these defaults. `run_pipeline.py` passes its own `--model`, `--api-url` and `--api-key` only to steps (`diarize.py`, `summarize.py`, `update_wiki.py`, `recap.py`) that have no entry for them here, unless you type them on its command line, which overrides every step. The wizard always uses each step's own entry, so give `diarize.py` one too, or it runs on the local model. Example structure:
   ```json
   {
       "run_pipeline.py": {
+          "--model": "llama3.1:70b"
+      },
+      "diarize.py": {
           "--model": "llama3.1:70b"
       },
       "recap.py": {
