@@ -4,6 +4,7 @@ import importlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
@@ -23,6 +24,15 @@ def segment(speaker, text, start, end=None, laughter=None):
     if laughter is not None:
         seg["meta_metrics"] = {"laughter": laughter}
     return seg
+
+
+def write_wav(path, samples, rate):
+    """A mono 16-bit WAV of `samples`."""
+    with wave.open(path, "wb") as recording:
+        recording.setnchannels(1)
+        recording.setsampwidth(2)
+        recording.setframerate(rate)
+        recording.writeframes(samples.tobytes())
 
 
 def import_with_stub_utils(name):
@@ -224,11 +234,7 @@ class RecapTests(unittest.TestCase):
         samples = (np.arange(rate * 6) // 2 - 12000).astype("<i2")   # a ramp: every position is recognisable
         with tempfile.TemporaryDirectory() as folder:
             path = str(Path(folder) / "session.wav")
-            with wave.open(path, "wb") as recording:
-                recording.setnchannels(1)
-                recording.setsampwidth(2)
-                recording.setframerate(rate)
-                recording.writeframes(samples.tobytes())
+            write_wav(path, samples, rate)
             self.assertEqual(self.recap.recording_format(path), (rate, 1))
             clip = self.recap.load_clip(path, 2.0, 3.5, rate, 1)
             self.assertEqual(len(clip), 1500)
@@ -238,6 +244,38 @@ class RecapTests(unittest.TestCase):
             mixed = np.frombuffer(mix.raw_data, "<i2")
             np.testing.assert_array_equal(mixed[:int(0.9 * rate)], samples[4 * rate:int(4.9 * rate)])
             np.testing.assert_array_equal(mixed[-int(0.9 * rate):], samples[int(1.1 * rate):2 * rate])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_mp3_clips_match_a_full_decode(self):
+        rate, ffmpeg = 8000, ["ffmpeg", "-nostdin", "-v", "error", "-y"]
+        noise = np.random.default_rng(1).normal(0, 4000, rate * 20).astype("<i2")   # any shift shows
+        with tempfile.TemporaryDirectory() as folder:
+            wav, mp3 = str(Path(folder) / "session.wav"), str(Path(folder) / "session.mp3")
+            write_wav(wav, noise, rate)
+            for bitrate in (["-b:a", "64k"], ["-q:a", "4"]):   # constant, then variable
+                subprocess.run(ffmpeg + ["-i", wav] + bitrate + [mp3], check=True)
+                whole = np.frombuffer(subprocess.run(ffmpeg + ["-i", mp3, "-f", "s16le", "-"],
+                                                     capture_output=True, check=True).stdout, "<i2")
+                for start, end in ((2.0, 3.5), (12.3, 14.0)):
+                    clip = self.recap.load_clip(mp3, start, end, rate, 1)
+                    np.testing.assert_array_equal(np.frombuffer(clip.raw_data, "<i2"),
+                                                  whole[round(start * rate):round(end * rate)])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_unreadable_recordings_say_why(self):
+        with tempfile.TemporaryDirectory() as folder:
+            garbage, picture = str(Path(folder) / "session.mp3"), str(Path(folder) / "cover.png")
+            Path(garbage).write_bytes(b"not audio " * 100)
+            for tool, read in (("ffprobe", lambda: self.recap.recording_format(garbage)),
+                               ("ffmpeg", lambda: self.recap.load_clip(garbage, 1.0, 2.0, 8000, 1))):
+                with self.assertRaises(RuntimeError) as failure:
+                    read()
+                self.assertTrue(str(failure.exception).startswith(f"{tool}: "))
+                self.assertIn(garbage, str(failure.exception))   # the tool's own message, naming the file
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=size=16x16",
+                            "-frames:v", "1", picture], check=True)
+            with self.assertRaisesRegex(RuntimeError, "no audio stream"):
+                self.recap.recording_format(picture)
 
     def test_fallback_offers_laughed_at_lines(self):
         clips = self.recap.fallback_candidates(self.lines, count=1)

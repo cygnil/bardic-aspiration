@@ -134,25 +134,35 @@ def fill(order, clips, target, gap=0.0):
     return sorted(chosen, key=lambda index: clips[index]["start"])
 
 
+def media_tool(command):
+    """The output of an ffmpeg or ffprobe command, or a RuntimeError carrying the tool's own error message."""
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode:
+        message = result.stderr.decode(errors="replace").strip() or f"exit status {result.returncode}"
+        raise RuntimeError(f"{command[0]}: {message}")
+    return result.stdout
+
+
 def recording_format(path):
     """(sample rate, channels) of a recording's first audio stream."""
-    result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
-                             "stream=sample_rate,channels", "-of", "json", path], capture_output=True, text=True, check=True)
-    stream = json.loads(result.stdout)["streams"][0]
-    return int(stream["sample_rate"]), int(stream["channels"])
+    streams = json.loads(media_tool(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                                     "stream=sample_rate,channels", "-of", "json", path])).get("streams")
+    if not streams:
+        raise RuntimeError(f"{path} has no audio stream")
+    return int(streams[0]["sample_rate"]), int(streams[0]["channels"])
 
 
 def load_clip(path, start, end, rate, channels, lead=0.5):
     """The stretch of a recording from `start` to `end` seconds, decoded on its own: ffmpeg seeks
-    straight to it (exact for the pipeline's constant-bitrate MP3s) instead of decoding the hours
-    before it, so a recap never holds the whole session in memory. It seeks `lead` seconds early and
-    drops them, because an MP3 decoder's first frames after a seek come out slightly different."""
+    straight to it instead of decoding the hours before it, so a recap never holds the whole session
+    in memory. The samples match a full decode, in constant- and variable-bitrate MP3s alike. It
+    seeks `lead` seconds early and drops them, because an MP3 decoder's first frames after a seek
+    come out slightly different."""
     lead = min(lead, start)
-    result = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start - lead:.3f}", "-i", path,
-                             "-ss", f"{lead:.3f}", "-t", f"{end - start:.3f}",
-                             "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(rate), "-ac", str(channels), "-"],
-                            capture_output=True, check=True)
-    return AudioSegment(data=result.stdout, sample_width=2, frame_rate=rate, channels=channels)
+    data = media_tool(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start - lead:.3f}", "-i", path,
+                       "-ss", f"{lead:.3f}", "-t", f"{end - start:.3f}",
+                       "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(rate), "-ac", str(channels), "-"])
+    return AudioSegment(data=data, sample_width=2, frame_rate=rate, channels=channels)
 
 
 def splice(path, spans, crossfade=CROSSFADE_DURATION):
@@ -250,6 +260,10 @@ if __name__ == "__main__":
         else:
             print(f"❌ Error: Master audio file '{audio_path}' not found on disk.")
             sys.exit(1)
+    if os.path.isdir(audio_path):
+        # transcribe.py records the folder when a session was transcribed from separate tracks
+        print(f"❌ Error: '{audio_path}' is a folder of separate tracks. Mix them into one recording and pass it with -a.")
+        sys.exit(1)
 
     summary_text = ""
     if os.path.exists(summary_path):
@@ -290,7 +304,11 @@ if __name__ == "__main__":
         clip_meta = clips[index]
         print(f"   ↳ [{format_timestamp(clip_meta['start'])}] {clip_meta['duration']}s {clip_meta['kind']}: "
               f"{clip_meta['reason'] or clip_text(clip_meta, segments, label, 80)}")
-    recap_mix = splice(audio_path, [(clips[index]["start"], clips[index]["end"]) for index in chosen])
+    try:
+        recap_mix = splice(audio_path, [(clips[index]["start"], clips[index]["end"]) for index in chosen])
+    except RuntimeError as e:
+        print(f"❌ Error: Couldn't cut clips from '{audio_path}': {e}")
+        sys.exit(1)
 
     print(f"💾 Exporting finalized compilation mix track out...")
     recap_mix.export(output_path, format="mp3", bitrate="192k")
