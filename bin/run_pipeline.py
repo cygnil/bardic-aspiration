@@ -176,8 +176,8 @@ if __name__ == "__main__":
     
     # --- STEP 5: ANNOTATE ---
     if 5 not in args.skip:
-        annotate_cmd = [ENV_PYTHON, "bin/annotate.py", campaign, str(session_num)]
-        run_command(annotate_cmd, "Zero-Shot Emotional & Contextual Inference")
+        annotate_cmd = [ENV_PYTHON, "bin/annotate.py", campaign, str(session_num)] + llm_flags("annotate.py")
+        run_command(annotate_cmd, "Laughter and Highlights")
     fire_hook("post_annotate", campaign, session_num)
 
     # --- STEP 6: VISUALIZE ---

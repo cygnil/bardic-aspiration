@@ -1,222 +1,288 @@
 #!/usr/bin/env python3
+"""Finds a session's highlights, for the recap and the graphs, in two passes.
 
-from utils import load_secrets
+1. Laughter. MIT's AudioSet classifier scores the recording for laughter second by second, and
+   each line gets the most laughter heard while it is said or in the 3 s after it
+   (meta_metrics.laughter). In netherdeep's recordings these scores stay low, since the table's
+   laughter mostly sits under speech, so what counts is how a line ranks within its session: the
+   summary's quotes in session 13 ranked at the 87th percentile. The per-second scores go to
+   reactions.json for the graphs.
+2. Highlights. An LLM reads the transcript 2.5 minutes at a time, with the lines followed by the
+   session's strongest 5% of laughter marked, and returns highlight spans with a kind, score and
+   reason, and what kind of scene each window is (transcript_annotated.json: highlights, scenes).
+
+These replace per-line GPT-2 surprisal and BART humor, drama and in-character scores, which
+carried almost no signal on lines a few words long."""
+
+from utils import get_api_client
+from transcript_text import cast_list, format_timestamp, load_registry, segment_times, speaker_labeler
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sys
 import time
-import torch
-import warnings
-from transformers import pipeline, AutoModelForCausalLM, AutoTokenizer, logging as hf_logging
 
-# Suppress harmless config warnings from older models
-hf_logging.set_verbosity_error()
-warnings.filterwarnings('ignore', category=UserWarning)
+import numpy as np
 
-secrets = load_secrets()
-HF_TOKEN = secrets.get("HF_TOKEN")
+REACTION_MODEL = "MIT/ast-finetuned-audioset-10-10-0.4593"
+LAUGHTER_LABELS = ("Laughter", "Baby laughter", "Giggle", "Snicker", "Belly laugh", "Chuckle, chortle")
+KINDS = ("funny", "dramatic", "surprising", "roleplay")
+MODES = ("roleplay", "combat", "exploration", "planning", "table talk")
+HIGHLIGHT_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["highlights", "mode"],
+    "properties": {
+        "highlights": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["first_line", "last_line", "kind", "score", "reason"],
+            "properties": {"first_line": {"type": "integer"}, "last_line": {"type": "integer"},
+                           "kind": {"type": "string", "enum": list(KINDS)}, "score": {"type": "integer"},
+                           "reason": {"type": "string"}}}},
+        "mode": {"type": "string", "enum": list(MODES)},
+    },
+}
 
-def append_surprisal_metric(segments, device):
-    print("📈 Analyzing dialogue surprisal (weirdness/uniqueness)...")
-    start_time = time.time()
-    
-    # We use a medium causal LM to calculate perplexity/loss with much higher accuracy
-    model_id = "gpt2-medium"
-    tokenizer = AutoTokenizer.from_pretrained(model_id, token=HF_TOKEN)
-    model = AutoModelForCausalLM.from_pretrained(model_id, token=HF_TOKEN)
-    
-    # Move model to device
-    if device == "cuda":
-        model = model.to("cuda")
-    
-    model.eval()
-    
-    # Process each segment
-    # It must be sequential to cleanly calculate the precise loss of each specific string
-    with torch.no_grad():
-        for seg in segments:
-            text = seg.get("text", "").strip()
-            if not text:
-                seg.setdefault("meta_metrics", {})
-                seg["meta_metrics"]["surprisal"] = 0.0
-                continue
-                
-            inputs = tokenizer(text, return_tensors="pt")
-            
-            # If the sentence is incredibly short or somehow tokenizes to nothing
-            if inputs["input_ids"].shape[1] < 2:
-                seg.setdefault("meta_metrics", {})
-                seg["meta_metrics"]["surprisal"] = 0.0
-                continue
-                
-            if device == "cuda":
-                inputs = {k: v.to("cuda") for k, v in inputs.items()}
-                
-            # By passing labels=input_ids, huggingface automatically computes the Cross Entropy Loss (surprisal)
-            outputs = model(inputs["input_ids"], labels=inputs["input_ids"])
-            loss = outputs.loss.item()
-            
-            # Record it (higher loss = higher surprisal)
-            seg.setdefault("meta_metrics", {})
-            seg["meta_metrics"]["surprisal"] = round(loss, 2)
-            
-    print(f"✅ Surprisal analysis complete. ({time.time() - start_time:.2f}s)")
-    return segments
-
-def append_emotional_valence(segments, device, emotion_threshold=0.35):
-    print("🎭 Analyzing dialogue emotional valence...")
-    start_time = time.time()
-    # Load a highly accurate conversational emotion classifier
-    classifier = pipeline("text-classification", model="j-hartmann/emotion-english-distilroberta-base", device=0 if device == "cuda" else -1, top_k=None, token=HF_TOKEN)
-    
-    # Process text in batches (the classifier handles list inputs efficiently)
-    texts_to_classify = [seg.get("text", "") for seg in segments]
-    
-    emotion_results = classifier(texts_to_classify, batch_size=16)
-    
-    for i, seg in enumerate(segments):
-        valid_emotions = {}
-        # Result[i] is a list of dicts: [{'label': 'joy', 'score': 0.8}, {'label': 'neutral', 'score': 0.1}, ...]
-        for emotion in emotion_results[i]:
-            if emotion['score'] >= emotion_threshold and emotion['label'] != 'neutral':
-                valid_emotions[emotion['label']] = round(emotion['score'], 4)
-                
-        # We only assign top emotions if they cross the confidence threshold
-        if valid_emotions:
-            seg["meta_metrics"]["emotions"] = valid_emotions
-
-    print(f"✅ Emotion analysis complete. ({time.time() - start_time:.2f}s)")
-    return segments
 
 def calculate_wps(segments):
     for seg in segments:
-        t_metrics = seg.get("transcription_metrics", {})
-        text = seg.get("text", "")
-        start = t_metrics.get("start", 0.0)
-        end = t_metrics.get("end", 0.0)
-        duration = end - start
-        
-        # Avoid division by zero
-        if duration > 0:
-            word_count = len(text.split())
-            seg.setdefault("transcription_metrics", {})
-            seg["transcription_metrics"]["wps"] = round(word_count / duration, 2)
+        start, end = segment_times(seg)
+        words = len(seg.get("text", "").split())
+        seg.setdefault("transcription_metrics", {})["wps"] = round(words / (end - start), 2) if end > start else 0.0
+    return segments
+
+
+def laughter_timeline(audio, device, window=2.0, hop=1.0, batch_size=64):
+    """Laughter probability for each `window`-second stretch of 16 kHz audio, every `hop` seconds:
+    the highest of the AudioSet laughter labels."""
+    import torch
+    from transformers import ASTFeatureExtractor, ASTForAudioClassification
+    extractor = ASTFeatureExtractor.from_pretrained(REACTION_MODEL)
+    model = ASTForAudioClassification.from_pretrained(REACTION_MODEL).to(device).eval()
+    if device == "cuda":
+        model = model.half()
+    columns = [index for index, name in model.config.id2label.items() if name in LAUGHTER_LABELS]
+    rate = extractor.sampling_rate
+    starts = np.arange(0, max(len(audio) / rate - window, 0) + hop, hop)
+    timeline = []
+    for first in range(0, len(starts), batch_size):
+        clips = [np.array(audio[int(start * rate):int((start + window) * rate)]) for start in starts[first:first + batch_size]]
+        features = extractor(clips, sampling_rate=rate, return_tensors="pt")["input_values"].to(device)
+        with torch.no_grad():
+            logits = model(features.half() if device == "cuda" else features).logits.float()
+        timeline.append(torch.sigmoid(logits[:, columns]).max(dim=1).values.cpu().numpy())
+    return np.round(np.concatenate(timeline), 3) if timeline else np.zeros(0)
+
+
+def recording_stamp(path):
+    stat = os.stat(path)
+    return {"size": stat.st_size, "mtime": int(stat.st_mtime)}
+
+
+def saved_laughter(reactions_path, audio_path):
+    """The laughter timeline in reactions.json, if an earlier run scored this same recording with
+    the same model, so re-running the highlight pass doesn't listen to the whole session again."""
+    try:
+        with open(reactions_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved.get("model") == REACTION_MODEL and saved.get("source") == recording_stamp(audio_path):
+            return np.asarray(saved["laughter"], dtype=float)
+    except (OSError, ValueError, KeyError, AttributeError):
+        pass
+    return None
+
+
+def line_laughter(segments, timeline, hop=1.0, after=3.0):
+    """The most laughter heard during each line or in the `after` seconds following it."""
+    scores = []
+    for seg in segments:
+        start, end = segment_times(seg)
+        first, last = int(start // hop), int((end + after) // hop)
+        stretch = timeline[first:last + 1]
+        scores.append(round(float(stretch.max()), 3) if len(stretch) else 0.0)
+    return scores
+
+
+def transcript_windows(segments, length=150.0, step=120.0):
+    """(first, last) line indices of overlapping stretches of transcript `length` seconds long,
+    starting every `step` seconds, so a highlight across a boundary is seen whole at least once."""
+    starts = [segment_times(seg)[0] for seg in segments]
+    if not starts:
+        return []
+    windows, begin = [], 0.0
+    while begin <= starts[-1]:
+        members = [index for index, start in enumerate(starts) if begin <= start < begin + length]
+        if members and (not windows or members[-1] > windows[-1][1]):
+            windows.append((members[0], members[-1]))
+        begin += step
+    return windows
+
+
+def window_text(segments, first, last, label, laughing):
+    lines = []
+    for index in range(first, last + 1):
+        seg = segments[index]
+        marker = " (table laughs)" if index in laughing else ""
+        lines.append(f"[{index}] {format_timestamp(segment_times(seg)[0])} {label(seg.get('speaker'))}: "
+                     f"{seg.get('text', '').strip()}{marker}")
+    return "\n".join(lines)
+
+
+def clean_reply(reply, first, last, segments, max_seconds=40.0):
+    """The reply's highlights that lie inside the window, with times, and its scene mode."""
+    highlights = []
+    for item in reply.get("highlights") or []:
+        try:
+            start_line, end_line = int(item["first_line"]), int(item["last_line"])
+            score = int(item.get("score", 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        start_line, end_line = max(start_line, first), min(end_line, last)
+        if start_line > end_line or item.get("kind") not in KINDS:
+            continue
+        start = segment_times(segments[start_line])[0]
+        while end_line > start_line and segment_times(segments[end_line])[1] - start > max_seconds:
+            end_line -= 1
+        highlights.append({"first_line": start_line, "last_line": end_line, "start": round(start, 2),
+                           "end": round(segment_times(segments[end_line])[1], 2), "kind": item["kind"],
+                           "score": max(1, min(10, score)), "reason": str(item.get("reason", "")).strip()})
+    mode = reply.get("mode") if reply.get("mode") in MODES else None
+    return highlights, mode
+
+
+def merge_highlights(highlights):
+    """Keeps the best-scoring of any highlights that share lines (overlapping windows find some
+    twice), in time order."""
+    kept = []
+    for item in sorted(highlights, key=lambda h: (-h["score"], h["first_line"])):
+        if all(item["last_line"] < other["first_line"] or item["first_line"] > other["last_line"] for other in kept):
+            kept.append(item)
+    return sorted(kept, key=lambda h: h["first_line"])
+
+
+def scene_spans(windows, modes, segments, step=120.0):
+    """Consecutive windows of the same mode joined into scenes: [{"start", "end", "mode"}]."""
+    scenes = []
+    for (first, last), mode in zip(windows, modes):
+        if not mode:
+            continue
+        start, end = segment_times(segments[first])[0], segment_times(segments[last])[1]
+        if scenes and scenes[-1]["mode"] == mode and start <= scenes[-1]["end"] + step:
+            scenes[-1]["end"] = round(max(scenes[-1]["end"], end), 2)
         else:
-            seg.setdefault("transcription_metrics", {})
-            seg["transcription_metrics"]["wps"] = 0.0
-            
-    return segments
+            if scenes:
+                start = max(start, scenes[-1]["end"])
+            scenes.append({"start": round(start, 2), "end": round(end, 2), "mode": mode})
+    return scenes
 
-def append_zero_shot_metrics(segments, device, threshold):
-    print("🎲 Analyzing dialogue for in-character probability, dramatic tension, and humor...")
-    start_time = time.time()
-    
-    # Using a stronger zero-shot classifier
-    classifier = pipeline("zero-shot-classification", model="facebook/bart-large-mnli", device=0 if device == "cuda" else -1, token=HF_TOKEN)
-    texts_to_classify = [seg.get("text", "") for seg in segments]
-    
-    # Analyze in-character vs out-of-character
-    print("   ↳ Pass 1/3: Character Alignment...")
-    candidate_labels_ic = ["in-character acting and fantasy roleplay", "out-of-character table talk and game rules"]
-    results_ic = classifier(
-        texts_to_classify, 
-        candidate_labels_ic, 
-        hypothesis_template="In a Dungeons and Dragons game, this spoken dialogue is {}.",
-        batch_size=8
-    )
-    
-    # Analyze drama vs calm
-    print("   ↳ Pass 2/3: Dramatic Tension...")
-    candidate_labels_drama = ["high stakes and dramatic tension", "calm and relaxed"]
-    results_drama = classifier(
-        texts_to_classify, 
-        candidate_labels_drama, 
-        hypothesis_template="This spoken dialogue is {}.",
-        batch_size=8
-    )
 
-    # Analyze humor vs serious
-    print("   ↳ Pass 3/3: Humor and Comedy...")
-    candidate_labels_humor = ["an intentional joke and extremely funny comedy", "a normal conversation, mundane, or entirely serious"]
-    results_humor = classifier(
-        texts_to_classify, 
-        candidate_labels_humor, 
-        hypothesis_template="This spoken dialogue is {}.",
-        batch_size=8
-    )
-    
-    for i, seg in enumerate(segments):
-        # Process IC scores
-        res_ic = results_ic[i]
-        scores_ic = dict(zip(res_ic['labels'], res_ic['scores']))
-        ic_score = scores_ic.get("in-character acting and fantasy roleplay", 0)
-        ooc_score = scores_ic.get("out-of-character table talk and game rules", 0)
-        seg["meta_metrics"]["in_character"] = round(ic_score - ooc_score, 2)
-        
-        # Process Drama scores
-        res_drama = results_drama[i]
-        scores_drama = dict(zip(res_drama['labels'], res_drama['scores']))
-        drama_score = scores_drama.get("high stakes and dramatic tension", 0)
-        calm_score = scores_drama.get("calm and relaxed", 0)
-        drama_diff = round(drama_score - calm_score, 2)
-        if drama_diff >= threshold:
-            seg["meta_metrics"]["drama"] = drama_diff
-        
-        # Process Humor scores
-        res_humor = results_humor[i]
-        scores_humor = dict(zip(res_humor['labels'], res_humor['scores']))
-        humor_score = scores_humor.get("an intentional joke and extremely funny comedy", 0)
-        serious_score = scores_humor.get("a normal conversation, mundane, or entirely serious", 0)
-        humor_diff = round(humor_score - serious_score, 2)
-        if humor_diff >= threshold:
-            seg["meta_metrics"]["humor"] = humor_diff
+def find_highlights(client, model, segments, label, laughing, workers=6, chat=None, cast=""):
+    from llm_json import chat_json
+    chat = chat or chat_json
+    with open(os.path.join("prompts", "highlighter.txt"), "r", encoding="utf-8") as f:
+        system = f.read()
+    if cast:
+        system += f"\n\nThe players, the characters they play, and their pronouns:\n{cast}\n"
+    windows = transcript_windows(segments)
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
 
-    print(f"✅ Context analysis complete. ({time.time() - start_time:.2f}s)")
-    return segments
+    def review(window):
+        first, last = window
+        try:
+            reply, used = chat(client, model, system, window_text(segments, first, last, label, laughing),
+                               schema=HIGHLIGHT_SCHEMA, name="highlights", reasoning_effort="low")
+        except Exception as error:
+            print(f"   ⚠️ Lines {first}-{last}: {error}")
+            return None, None, None
+        return (*clean_reply(reply, first, last, segments), used)
 
-def process_annotation(campaign_name, session_num, emotion_threshold):
-    # Establish directory structures
-    session_str = f"{str(session_num).zfill(3)}"
-    target_dir = os.path.join("campaigns", campaign_name, "sessions", session_str)
+    print(f"🎬 Reading {len(windows)} windows of transcript with '{model}'...")
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        results = list(pool.map(review, windows))
+    highlights, modes, failed = [], [], 0
+    for found, mode, used in results:
+        failed += found is None
+        highlights += found or []
+        modes.append(mode)
+        for key in usage:
+            usage[key] += getattr(used, key, 0) or 0
+    if failed:
+        print(f"   ⚠️ {failed} of {len(windows)} windows failed and have no highlights.")
+    return merge_highlights(highlights), scene_spans(windows, modes, segments), usage
+
+
+def process_annotation(campaign_name, session_num, api_url=None, api_key=None, model_name="qwen2.5",
+                       skip_llm=False, workers=6):
+    target_dir = os.path.join("campaigns", campaign_name, "sessions", f"{str(session_num).zfill(3)}")
     input_path = os.path.join(target_dir, "transcript.json")
-    output_json_path = os.path.join(target_dir, "transcript_annotated.json")
-    
     if not os.path.exists(input_path):
-         print(f"❌ Error: Target reference path '{input_path}' not found. You must run transcribe.py first.")
-         sys.exit(1)
-         
+        print(f"❌ Error: Target reference path '{input_path}' not found. You must run transcribe.py first.")
+        sys.exit(1)
     with open(input_path, "r", encoding="utf-8") as f:
         session_manifest = json.load(f)
-        
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    processed_transcript = session_manifest.get("transcript", [])
-    
-    # Calculate WPS sequentially (extremely fast CPU-bound)
-    processed_transcript = calculate_wps(processed_transcript)
-    
-    processed_transcript = append_surprisal_metric(processed_transcript, device)
-    processed_transcript = append_zero_shot_metrics(processed_transcript, device, emotion_threshold)
-    processed_transcript = append_emotional_valence(processed_transcript, device, emotion_threshold)
-        
-    session_manifest["transcript"] = processed_transcript
+    segments = calculate_wps(session_manifest.get("transcript", []))
 
+    laughter = [0.0] * len(segments)
+    audio_path = session_manifest.get("session_file")
+    reactions_path = os.path.join(target_dir, "reactions.json")
+    if audio_path and os.path.isfile(audio_path):
+        timeline = saved_laughter(reactions_path, audio_path)
+        if timeline is not None:
+            print("😂 Reusing the laughter scores in reactions.json (same recording).")
+        else:
+            import torch
+            from audio_io import load_audio
+            started = time.time()
+            print(f"😂 Listening for laughter in {audio_path}...")
+            timeline = laughter_timeline(load_audio(audio_path), "cuda" if torch.cuda.is_available() else "cpu")
+            with open(reactions_path, "w", encoding="utf-8") as f:
+                json.dump({"model": REACTION_MODEL, "source": recording_stamp(audio_path), "hop": 1.0, "window": 2.0,
+                           "laughter": timeline.tolist()}, f)
+            print(f"✅ Laughter scored. ({time.time() - started:.0f}s)")
+        laughter = line_laughter(segments, timeline)
+    else:
+        print(f"⚠️ Recording not found ({audio_path}); skipping laughter.")
+    for seg, score in zip(segments, laughter):
+        seg["meta_metrics"] = {"laughter": score}
+
+    highlights, scenes = [], []
+    if not skip_llm:
+        cutoff = float(np.percentile(laughter, 95)) if any(laughter) else 1.0
+        laughing = {index for index, score in enumerate(laughter) if score >= cutoff and score > 0}
+        registry = load_registry(campaign_name)
+        label = speaker_labeler(session_manifest.get("speaker_identities") or {}, registry)
+        client = get_api_client(api_url=api_url, api_key=api_key)
+        highlights, scenes, usage = find_highlights(client, model_name, segments, label, laughing, workers,
+                                                    cast=cast_list(registry))
+        for item in highlights:
+            item["laughter"] = max(laughter[item["first_line"]:item["last_line"] + 1])
+        print(f"✅ {len(highlights)} highlights ({usage['prompt_tokens']} prompt and {usage['completion_tokens']} completion tokens).")
+        for item in sorted(highlights, key=lambda h: -h["score"])[:8]:
+            print(f"   {item['score']:>2} {format_timestamp(item['start'])} {item['kind']}: {item['reason']}")
+
+    session_manifest["transcript"] = segments
+    session_manifest["highlights"] = highlights
+    session_manifest["scenes"] = scenes
+    output_json_path = os.path.join(target_dir, "transcript_annotated.json")
     with open(output_json_path, "w", encoding="utf-8") as f:
         json.dump(session_manifest, f, indent=4, ensure_ascii=False)
-        
     print(f"🎉 Success! Annotated data saved to: {output_json_path}")
 
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Annotate D&D Transcript with Emotion.")
+    parser = argparse.ArgumentParser(description="Score laughter and find the highlights in a session transcript.")
     parser.add_argument("campaign", help="Name of the campaign (e.g. 'netherdeep')")
     parser.add_argument("session", type=int, help="Session number (e.g. 1)")
-    parser.add_argument("-e", "--emotion-threshold", type=float, default=0.35, help="Minimum probability (0-1) to preserve an emotion tag (default 0.35)")
-    parser.add_argument("-m", "--model", help="Target model engine (Not currently utilized by annotate logic, absorbed for compatibility).")
+    parser.add_argument("-m", "--model", default="qwen2.5", help="Model for the highlight pass (default: qwen2.5).")
     parser.add_argument("-u", "--api-url", help="API URL for remote inference.")
     parser.add_argument("-k", "--api-key", help="API Key for remote inference.")
     parser.add_argument("--local", action="store_true", help="Force local inference usage and ignore defaults.json API URLs.")
+    parser.add_argument("--skip-llm", action="store_true", help="Only score laughter; find no highlights.")
+    parser.add_argument("--workers", type=int, default=6, help="Transcript windows sent to the model at once (default: 6).")
     from utils import apply_defaults
     apply_defaults(parser, 'annotate.py')
     args = parser.parse_args()
-        
-    process_annotation(args.campaign, args.session, args.emotion_threshold)
+    if args.local:
+        args.api_url = None
+        args.api_key = None
+
+    process_annotation(args.campaign, args.session, args.api_url, args.api_key, args.model, args.skip_llm, args.workers)

@@ -1,138 +1,170 @@
 #!/usr/bin/env python3
+"""Cuts an audio recap of a session from its best moments.
+
+Candidate clips are annotate.py's highlights and the summary's quotes, found in the transcript.
+The LLM director ranks them, with the summary (and the next session's, with --next) for context;
+Python then takes clips in rank order until the target length is filled, so the LLM never has to
+add up durations. A clip runs from the first line of its moment to the last, so a joke keeps its
+setup, padded by 200 ms either side, plus 1.5 s when the table laughs after it."""
 
 import argparse
 import json
 import os
 import sys
+
+import numpy as np
 from pydub import AudioSegment
 
+from llm_json import chat_json
+from quote_check import QUOTE_LINE, find_quote, seconds, words
+from transcript_text import format_timestamp, load_registry, segment_times, speaker_labeler
+from utils import get_api_client
+
 CROSSFADE_DURATION = 50
+PAD = 0.2           # seconds either side of a clip, so first and last words aren't clipped
+LAUGH_TAIL = 1.5    # seconds kept after a clip the table laughs at
+MIN_CLIP, MAX_CLIP = 1.5, 30.0
+MAX_CANDIDATES = 60   # clips shown to the director
+DIRECTOR_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["ranked"],
+                   "properties": {"ranked": {"type": "array", "items": {"type": "integer"}}}}
 
-from utils import get_api_client, get_wsl_host_ip
-from transcript_text import load_registry, speaker_labeler
 
-# --- DATA LOADING ---
 def load_json(path):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
-# --- THE DIRECTOR: LLM SCORING ---
-def rank_audio_segments(client, transcript_data, registry, model_name, summary_text, next_session_text, target_length, label=None):
-    print(f"🤖 [Agent: Director] Reviewing transcript with '{model_name}' to find cinematic highlights...")
-    label = label or (lambda tag: tag or "UNKNOWN_SPEAKER")
 
-    # Compress transcript for payload
-    condensed_segments = []
-    for idx, s in enumerate(transcript_data["transcript"]):
-        # Discard clips shorter than 1.5 seconds (likely random laughs/crosstalk)
-        start_time = s.get("transcription_metrics", {}).get("start", 0)
-        end_time = s.get("transcription_metrics", {}).get("end", 0)
-        duration = end_time - start_time
-        if duration >= 1.5:
-             condensed_segments.append({
-                 "id": idx, 
-                 "duration": round(duration, 1), 
-                 "speaker": label(s.get("speaker")),
-                 "text": s.get("text", ""),
-                 # Include annotations if present
-                 "drama": s.get("meta_metrics", {}).get("drama"),
-                 "surprisal": s.get("meta_metrics", {}).get("surprisal"),
-                 "humor": s.get("meta_metrics", {}).get("humor")
-             })
-             
-    total_len = len(condensed_segments)
-    safe_condensed = condensed_segments
-    
-    # If the transcript is massive, take a spread avoiding the early game (table chatter)
-    if total_len > 300:
-        safe_condensed = condensed_segments[int(total_len * 0.15):]
-        # Only pass a max of 1000 items to the LLM to save token limits
-        if len(safe_condensed) > 1000:
-             step = len(safe_condensed) // 1000
-             safe_condensed = safe_condensed[::step]
-    
-    registry_info = json.dumps(registry.get("reference_lexicon", []), indent=2)
+def quote_spans(summary_text, segments):
+    """(first, last) line indices of each summary quote found in the transcript."""
+    segment_words = [words(seg.get("text", "")) for seg in segments]
+    starts = [segment_times(seg)[0] for seg in segments]
+    spans = []
+    for row in (summary_text or "").split("\n"):
+        match = QUOTE_LINE.match(row)
+        quote = words(match.group("quote")) if match else []
+        found = find_quote(quote, segment_words, starts, seconds(match.group("time"))) if quote else None
+        if found:
+            spans.append((min(found), max(found)))
+    return spans
 
-    with open(os.path.join("prompts", "director.txt"), "r", encoding="utf-8") as prompt_file:
-        prompt_text = prompt_file.read()
 
-    # We inject the specific target_length math directly at runtime
-    prompt = prompt_text.replace(
-        "your Target Length.", 
-        f"~{target_length} seconds!"
-    )
-
-    payload = f"Campaign Registry:\n{registry_info}\n\n"
-    if summary_text:
-        payload += f"Key Session Beats:\n{summary_text}\n\n"
-    if next_session_text:
-         payload += f"Next Session Preview (Crucial Context):\n{next_session_text}\n\n"
-         
-    payload += f"Transcript Dataset:\n{json.dumps(safe_condensed)}"
-
-    try:
-        # Check if we're using local inference JSON mode or standard provider output
-        is_local = False
-        if client.base_url:
-            base_url_str = str(client.base_url)
-            host_env_ip = get_wsl_host_ip()
-            if host_env_ip in base_url_str or "localhost" in base_url_str or "127.0.0.1" in base_url_str:
-                is_local = True
-
-        if is_local:
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": payload}
-                ],
-                response_format={"type": "json_object"},
-            )
+def build_candidates(segments, highlights, quotes):
+    """Candidate clips from highlights and quoted lines, overlapping ones joined, with times."""
+    items = [{"first_line": h["first_line"], "last_line": h["last_line"], "kind": h.get("kind", "highlight"),
+              "score": h.get("score", 5), "reason": h.get("reason", "")} for h in highlights]
+    items += [{"first_line": first, "last_line": last, "kind": "quote", "score": 5, "reason": "quoted in the summary"}
+              for first, last in quotes]
+    merged = []
+    for item in sorted(items, key=lambda i: (i["first_line"], -i["last_line"])):
+        if merged and item["first_line"] <= merged[-1]["last_line"]:
+            last = merged[-1]
+            last["last_line"] = max(last["last_line"], item["last_line"])
+            last["score"] = max(last["score"], item["score"])
+            last["quoted"] = last["quoted"] or item["kind"] == "quote"
+            if last["kind"] == "quote" and item["kind"] != "quote":
+                last["kind"], last["reason"] = item["kind"], item["reason"]
         else:
-            # External providers (OpenAI, Anthropic, Groq, etc) may not uniformly support response_format={"type": "json_object"}
-            prompt += "\nIMPORTANT: Provide ONLY the raw JSON object. Do not include markdown codeblocks like ```json."
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": payload}
-                ]
-            )
+            merged.append(dict(item, quoted=item["kind"] == "quote"))
 
-        content = response.choices[0].message.content
-        print(f"   [Debug] RAW LLM OUTPUT:\n{content}\n")
-        
-        # Clean markdown code blocks if the remote LLM ignored our instruction
-        if content.startswith("```json"):
-            content = content[7:]
-            if content.endswith("```"):
-                content = content[:-3]
-        elif content.startswith("```"):
-            content = content[3:]
-            if content.endswith("```"):
-                content = content[:-3]
-        content = content.strip()
-        
-        result = json.loads(content)
-        ids = result.get("selected_ids", result.get("ids", result.get("id", [])))
-        
-        # If the LLM returned a single integer instead of an array, wrap it in a list
-        if isinstance(ids, int):
-            ids = [ids]
-            
-        if not ids or not isinstance(ids, list):
-             for key, value in result.items():
-                  if isinstance(value, list) and len(value) > 0 and isinstance(value[0], int):
-                       ids = value
-                       break
-                       
-        if not isinstance(ids, list):
-            ids = []
-            
-        return ids
+    laughter = [seg.get("meta_metrics", {}).get("laughter", 0.0) for seg in segments]
+    laughing = float(np.percentile(laughter, 95)) if any(laughter) else float("inf")
+    clips = []
+    for item in merged:
+        first, last = item["first_line"], item["last_line"]
+        start = max(0.0, segment_times(segments[first])[0] - PAD)
+        while last > first and segment_times(segments[last])[1] + PAD - start > MAX_CLIP:
+            last -= 1
+        end = segment_times(segments[last])[1] + PAD
+        loudest = max(laughter[first:last + 1])
+        if loudest > 0 and loudest >= laughing:
+            end += LAUGH_TAIL
+        if MIN_CLIP <= end - start <= MAX_CLIP + LAUGH_TAIL:
+            clips.append(dict(item, last_line=last, start=round(start, 2), end=round(end, 2),
+                              duration=round(end - start, 1), laughter=loudest))
+    return clips
+
+
+def shortlist(clips, limit=MAX_CANDIDATES):
+    """The summary's quotes and then the best-scoring clips, the most laughed-at first among equal
+    scores, up to `limit` in all and in time order, so the director's prompt fits a local model."""
+    if len(clips) <= limit:
+        return clips
+    best = sorted(clips, key=lambda clip: (not clip["quoted"], -clip["score"], -clip["laughter"]))
+    return sorted(best[:limit], key=lambda clip: clip["start"])
+
+
+def fallback_candidates(segments, count=MAX_CANDIDATES):
+    """Single lines of 2 s or more when there are no highlights or quotes: those followed by the
+    most laughter, or else lines spread evenly through the session."""
+    usable = [index for index, seg in enumerate(segments) if segment_times(seg)[1] - segment_times(seg)[0] >= 2.0]
+    if any(segments[index].get("meta_metrics", {}).get("laughter") for index in usable):
+        usable = sorted(usable, key=lambda index: -segments[index]["meta_metrics"].get("laughter", 0.0))[:count]
+    else:
+        usable = usable[::max(1, len(usable) // count)]
+    return build_candidates(segments, [{"first_line": index, "last_line": index, "kind": "line", "score": 1, "reason": ""}
+                                       for index in sorted(usable)], [])
+
+
+def spacing(clips, target, session_length):
+    """How far apart to keep the recap's clips at first: half the session's length divided by about
+    how many clips the recap will hold, so they come from all through the session."""
+    if not clips:
+        return 0.0
+    typical = float(np.median([clip["duration"] for clip in clips]))
+    return session_length / (2 * max(1.0, target / typical))
+
+
+def fill(order, clips, target, gap=0.0):
+    """Clip indices taken in `order` until their total is about `target` seconds (up to 10% over),
+    in time order. A first pass skips clips starting within `gap` seconds of one already taken, so
+    the recap isn't all from one part of the session; a second pass fills any time left."""
+    chosen, total = [], 0.0
+    for keep_apart in ((gap, 0.0) if gap else (0.0,)):
+        for index in order:
+            if total >= target * 0.95:
+                break
+            clip = clips[index]
+            if index in chosen or total + clip["duration"] > target * 1.1:
+                continue
+            if any(abs(clip["start"] - clips[other]["start"]) < keep_apart for other in chosen):
+                continue
+            chosen.append(index)
+            total += clip["duration"]
+    return sorted(chosen, key=lambda index: clips[index]["start"])
+
+
+def clip_text(clip, segments, label, limit=400):
+    text = " / ".join(f"{label(segments[index].get('speaker'))}: {segments[index].get('text', '').strip()}"
+                      for index in range(clip["first_line"], clip["last_line"] + 1))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def rank_clips(client, model_name, clips, segments, label, summary_text, next_session_text, target_length):
+    """Clip indices best first: the director's ranking, then any it left out, by score."""
+    print(f"🤖 [Agent: Director] Ranking {len(clips)} candidate clips with '{model_name}'...")
+    with open(os.path.join("prompts", "director.txt"), "r", encoding="utf-8") as prompt_file:
+        prompt = prompt_file.read().replace("{target}", str(target_length))
+    listing = [{"id": index, "time": format_timestamp(clip["start"]), "seconds": clip["duration"], "kind": clip["kind"],
+                "why": clip["reason"], "lines": clip_text(clip, segments, label)} for index, clip in enumerate(clips)]
+    payload = ""
+    if summary_text:
+        payload += f"Session Summary:\n{summary_text}\n\n"
+    if next_session_text:
+        payload += f"Next Session Preview (Crucial Context):\n{next_session_text}\n\n"
+    payload += "Candidate Clips:\n" + "\n".join(json.dumps(item, ensure_ascii=False) for item in listing)
+    ranked = []
+    try:
+        reply, usage = chat_json(client, model_name, prompt, payload, schema=DIRECTOR_SCHEMA, name="ranking", reasoning_effort="low")
+        if usage:
+            print(f"   ({getattr(usage, 'prompt_tokens', '?')} prompt and {getattr(usage, 'completion_tokens', '?')} completion tokens)")
+        for index in reply.get("ranked", []):
+            if isinstance(index, int) and 0 <= index < len(clips) and index not in ranked:
+                ranked.append(index)
     except Exception as e:
-        print(f"❌ Error parsing director's choices: {e}")
-        sys.exit(1)
+        print(f"⚠️ Director failed ({e}); ranking clips by highlight score instead.")
+    rest = sorted((index for index in range(len(clips)) if index not in ranked), key=lambda index: -clips[index]["score"])
+    return ranked + rest
+
 
 # --- RUNTIME ENGINE ---
 if __name__ == "__main__":
@@ -146,7 +178,7 @@ if __name__ == "__main__":
     parser.add_argument("-u", "--api-url", help="Optional remote API base URL.")
     parser.add_argument("-k", "--api-key", help="Optional API key for the remote endpoint.")
     parser.add_argument("--local", action="store_true", help="Force local inference usage and ignore defaults.json API URLs.")
-    
+
     from utils import apply_defaults
     apply_defaults(parser)
     args = parser.parse_args()
@@ -158,7 +190,7 @@ if __name__ == "__main__":
     # Directory structures
     session_str = f"{str(args.session).zfill(3)}"
     target_dir = os.path.join("campaigns", args.campaign, "sessions", session_str)
-    
+
     transcript_path = os.path.join(target_dir, "transcript_annotated.json")
     if not os.path.exists(transcript_path):
         transcript_path = os.path.join(target_dir, "transcript.json")
@@ -177,7 +209,7 @@ if __name__ == "__main__":
         if not audio_path:
             print(f"❌ Error: Master audio file not provided (-a) and not found in transcript.")
             sys.exit(1)
-            
+
     if not os.path.exists(audio_path):
         # Fallback to local execution directory if it's a relative path from transcription
         audio_fallback = os.path.join(os.getcwd(), os.path.basename(audio_path))
@@ -187,8 +219,6 @@ if __name__ == "__main__":
             print(f"❌ Error: Master audio file '{audio_path}' not found on disk.")
             sys.exit(1)
 
-    registry = session_package.get("campaign_metadata", {})
-            
     summary_text = ""
     if os.path.exists(summary_path):
         with open(summary_path, "r", encoding="utf-8") as f:
@@ -201,7 +231,7 @@ if __name__ == "__main__":
         next_dir = os.path.join("campaigns", args.campaign, "sessions", next_session_str)
         # Just grab the summary itself so it knows what actually happened!
         next_summary_path = os.path.join(next_dir, "summary.md")
-        
+
         if os.path.exists(next_summary_path):
             with open(next_summary_path, "r", encoding="utf-8") as f:
                 next_session_text = f.read()
@@ -209,43 +239,37 @@ if __name__ == "__main__":
         else:
             print(f"⚠️ Warning: --next requested, but session '{next_session_str}' summary not found. Proceeding without foreshadowing context.")
 
-    client = get_api_client(api_url=args.api_url, api_key=args.api_key)
-
-    label = speaker_labeler(session_package.get("speaker_identities") or {}, load_registry(args.campaign))
-    chosen_ids = rank_audio_segments(client, session_package, registry, args.model, summary_text, next_session_text, args.length, label)
-    
-    if not chosen_ids:
-        print("❌ LLM director failed to return valid segment IDs.")
+    segments = session_package.get("transcript", [])
+    clips = shortlist(build_candidates(segments, session_package.get("highlights") or [], quote_spans(summary_text, segments)))
+    if not clips:
+        print("⚠️ No highlights or summary quotes to choose from (run annotate.py); offering single lines instead.")
+        clips = fallback_candidates(segments)
+    if not clips:
+        print("❌ The transcript has no lines long enough to use.")
         sys.exit(1)
+
+    client = get_api_client(api_url=args.api_url, api_key=args.api_key)
+    label = speaker_labeler(session_package.get("speaker_identities") or {}, load_registry(args.campaign))
+    ranking = rank_clips(client, args.model, clips, segments, label, summary_text, next_session_text, args.length)
+    chosen = fill(ranking, clips, args.length, spacing(clips, args.length, segment_times(segments[-1])[1]))
 
     print(f"📂 Loading master audio asset into memory: {audio_path}")
     full_audio = AudioSegment.from_file(audio_path)
     recap_mix = AudioSegment.empty()
 
-    print(f"✂️ Splicing {len(chosen_ids)} key clips together with dynamic crossfades...")
-    for idx in sorted(chosen_ids):
-        # Gracefully handle IDs that might be out of bounds if the LLM hallucinates
-        if idx < 0 or idx >= len(session_package["transcript"]):
-            continue
-            
-        segment_meta = session_package["transcript"][idx]
-        start_time = segment_meta.get("transcription_metrics", {}).get("start", 0)
-        end_time = segment_meta.get("transcription_metrics", {}).get("end", 0)
-        start_ms = int(start_time * 1000)
-        end_ms = int(end_time * 1000)
-        clip_duration_ms = end_ms - start_ms
-        
-        clip = full_audio[start_ms:end_ms]
-        print(f"   ↳ Cut Added [{start_time}s -> {end_time}s] {segment_meta.get('speaker', 'UNKNOWN_SPEAKER')}: '{segment_meta.get('text', '')[:50]}...' ({clip_duration_ms}ms)")
-        
+    print(f"✂️ Splicing {len(chosen)} clips together with crossfades...")
+    for index in chosen:
+        clip_meta = clips[index]
+        clip = full_audio[int(clip_meta["start"] * 1000):int(clip_meta["end"] * 1000)]
+        print(f"   ↳ [{format_timestamp(clip_meta['start'])}] {clip_meta['duration']}s {clip_meta['kind']}: "
+              f"{clip_meta['reason'] or clip_text(clip_meta, segments, label, 80)}")
         if len(recap_mix) > 0:
-            current_crossfade = min(CROSSFADE_DURATION, int(clip_duration_ms / 3))
-            recap_mix = recap_mix.append(clip, crossfade=current_crossfade)
+            recap_mix = recap_mix.append(clip, crossfade=min(CROSSFADE_DURATION, len(clip) // 3))
         else:
             recap_mix = clip
 
     print(f"💾 Exporting finalized compilation mix track out...")
     recap_mix.export(output_path, format="mp3", bitrate="192k")
-    
+
     runtime_seconds = round(len(recap_mix) / 1000, 2)
     print(f"\n🎉 Success! Audio recap constructed: {output_path} ({runtime_seconds}s long)")

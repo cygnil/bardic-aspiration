@@ -5,12 +5,12 @@ recordings in reference_audio/ and the voices saved from confirmed sessions (--c
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 import torch
 import numpy as np
 
+from audio_io import SAMPLE_RATE, load_audio
 from voices import (EMBEDDING_MODEL, UNKNOWN, centroid, known_voices, learn_voices, load_learned_voices,
                     match_voice, speech_seconds, voice_clips)
 
@@ -22,7 +22,6 @@ except ImportError:
     sys.exit(1)
 
 AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".ogg")
-SAMPLE_RATE = 16000
 
 
 def load_secrets():
@@ -49,14 +48,6 @@ def embed(inference, audio):
         audio = {"waveform": torch.from_numpy(np.array(audio, dtype=np.float32))[None], "sample_rate": SAMPLE_RATE}
     vector = np.asarray(inference(audio), dtype=float)
     return vector.mean(axis=0) if vector.ndim > 1 else vector
-
-
-def load_audio(path):
-    """Decodes a whole recording to 16 kHz mono samples once, so clips can be cut from memory:
-    cropping an MP3 clip by clip decodes it from the start each time."""
-    result = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-f", "f32le", "-ac", "1",
-                             "-ar", str(SAMPLE_RATE), "-"], capture_output=True, check=True)
-    return np.frombuffer(result.stdout, dtype="<f4")
 
 
 def session_voices(inference, target_dir, manifest):
