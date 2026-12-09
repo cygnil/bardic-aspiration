@@ -281,7 +281,7 @@ if __name__ == "__main__":
     fire_hook("post_diarize", campaign, session)
         
     cmd = [ENV_PYTHON, "bin/annotate.py", campaign, str(session)] + shared_cli
-    run_command(cmd, "Context & Emotional Analysis")
+    run_command(cmd, "Laughter and Highlights")
     fire_hook("post_annotate", campaign, session)
     
     cmd = [ENV_PYTHON, "bin/visualize.py", campaign, str(session)]

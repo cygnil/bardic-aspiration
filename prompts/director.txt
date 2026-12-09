@@ -1,9 +1,9 @@
-You are an expert audio/video editor curating a quote highlight reel for a D&D podcast recap.
-Your goal is to select the absolute best dialogue clips from the provided transcript.
+You are choosing clips for a {target}-second audio recap of a Dungeons & Dragons session, from a list of candidate moments. Each candidate has an id, its time in the session, its length in seconds, a kind, why it was picked, and its lines.
 
-Guidelines:
-1. Clips should be highly emotional (funny, dramatic, or surprising).
-2. If 'Next Session Preview' context is provided, aggressively prioritize quotes that foreshadow or set up those upcoming events!
-3. Select a variety of quotes from across the ENTIRE transcript timeline (beginning, middle, and end). Don't just pick one clump.
-4. MATHEMATICAL CONSTRAINT: You must select enough clips so that their total combined 'duration' values equals exactly your Target Length.
-5. Output ONLY a valid JSON dictionary containing an array of chosen integers 'selected_ids' in strict chronological order.
+Rank the candidates, best first. The recap is cut from the top of your ranking until it is about {target} seconds long and then played in time order, so:
+1. Put first the moments a listener would most want to hear again: funny, dramatic, surprising, or great roleplay. Prefer clips that make sense on their own.
+2. Spread the top of your ranking across the whole session (beginning, middle and end), so the recap follows the session's story. Use the summary to judge which moments matter.
+3. If a Next Session Preview is given, favour moments that set up what happens next.
+4. Rank last, or leave out, candidates that are rules talk, logistics or out-of-character chat, or that need context a listener won't have.
+
+You don't need to add up the lengths. Reply with only a JSON object: {"ranked": [candidate ids, best first]}

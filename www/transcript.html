@@ -137,6 +137,15 @@
                 ];
                 let cIdx = 0;
 
+                // Highlights from annotate.py: a badge on each one's first line, a tint on all its lines
+                const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+                const highlightStarts = {};
+                const highlightLines = new Set();
+                (data.highlights || []).forEach(h => {
+                    highlightStarts[h.first_line] = h;
+                    for (let i = h.first_line; i <= h.last_line; i++) highlightLines.add(i);
+                });
+
                 data.transcript.forEach((seg, idx) => {
                     // Resolve speaker identity color binding
                     let speaker = seg.speaker || "UNKNOWN";
@@ -174,6 +183,7 @@
                             <div class="metric-row"><span class="metric-label">Clarity SNR:</span><span class="metric-val">${metrics.clarity} dB</span></div>`;
                             
                         if (seg.meta_metrics) {
+                            if (seg.meta_metrics.laughter !== undefined) tooltipGrid += `<div class="metric-row"><span class="metric-label">Laughter After:</span><span class="metric-val">${Math.round(seg.meta_metrics.laughter * 100)}%</span></div>`;
                             if (seg.meta_metrics.surprisal !== undefined) tooltipGrid += `<div class="metric-row"><span class="metric-label">Surprisal:</span><span class="metric-val">${seg.meta_metrics.surprisal}</span></div>`;
                             if (seg.meta_metrics.in_character !== undefined) tooltipGrid += `<div class="metric-row"><span class="metric-label">In-Character %:</span><span class="metric-val">${Math.floor(seg.meta_metrics.in_character * 100)}%</span></div>`;
                         }
@@ -194,15 +204,23 @@
                              annotationsHtml = `<span class="annotation-badge tooltip">⚙️ <span class="tooltiptext"><strong>Dialog Metrics</strong><hr style="border:0;border-top:1px solid #555;margin:4px 0;">${tooltipGrid}</span></span>`;
                         }
                     }
-                    
+
+                    let highlightHtml = '';
+                    const highlight = highlightStarts[idx];
+                    if (highlight) {
+                        highlightHtml = `<span class="annotation-badge tooltip">⭐ ${escapeHtml(highlight.kind)} <span class="tooltiptext"><strong>Highlight (${escapeHtml(highlight.score)}/10)</strong><hr style="border:0;border-top:1px solid #555;margin:4px 0;">${escapeHtml(highlight.reason)}</span></span>`;
+                    }
+                    const lineStyle = highlightLines.has(idx) ? ' style="background: rgba(255, 193, 7, 0.12);"' : '';
+
                     html += `
-                        <div class="transcript-line" id="utterance-${idx}">
+                        <div class="transcript-line" id="utterance-${idx}"${lineStyle}>
                             <div class="speaker-label" style="color: ${spkColor}">
                                 ${speaker}
                             </div>
                             <div class="utterance-text">
-                                ${timestampHtml} 
+                                ${timestampHtml}
                                 ${seg.text}
+                                ${highlightHtml}
                                 ${annotationsHtml}
                             </div>
                         </div>

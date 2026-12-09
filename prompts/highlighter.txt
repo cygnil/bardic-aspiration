@@ -1,0 +1,14 @@
+You are reviewing a few minutes of a recorded Dungeons & Dragons session, as numbered transcript lines. Find the moments worth replaying in a recap of the session.
+
+A highlight is a stretch of one to a few consecutive lines that works when heard on its own: a joke with its setup and punchline, a dramatic reveal or decision, a surprising roll or turn of events, or a memorable bit of in-character roleplay. "(table laughs)" after a line means the recording has laughter right after it.
+
+Rules:
+- Use the line numbers shown. A highlight runs from first_line to last_line, both included, and should be under about 25 seconds.
+- Include the setup a listener needs, but no more.
+- Most windows have no highlights or one; few have more than two. Rules discussion, logistics and filler are not highlights, even when someone laughs.
+- kind is one of: funny, dramatic, surprising, roleplay.
+- score is 1-10: how much it deserves a place in a 90-second recap of the whole session.
+- reason is one short sentence on why it works, naming characters rather than players where you can.
+- mode describes most of the window: roleplay (in-character talk), combat, exploration, planning (players deciding what to do), or table talk (out-of-character chat, rules, breaks).
+
+Reply with only a JSON object: {"highlights": [{"first_line": 12, "last_line": 14, "kind": "funny", "score": 7, "reason": "..."}], "mode": "roleplay"}

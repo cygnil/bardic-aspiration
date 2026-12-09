@@ -160,12 +160,12 @@ The pipeline consists of the following 10 steps. You can pass these numbers to t
 2. **Speaker Reference Sample Extraction** (`extract_samples.py`): Writes about 30 s of each speaker to `samples/<speaker>.mp3`, for listening: clean 2-8 s lines with no one else speaking.
 3. **Pre-Diarization Voice Biometric Mapping** (`match_speakers.py`): Compares each speaker's voice with the recordings in `campaigns/<campaign>/reference_audio/` (one file per player, named after them) and with voices saved from confirmed sessions. A speaker is only named when the best voice is close enough (`-t`, default 0.55) and clearly ahead of the next (`--margin`, default 0.1). See [Voice matching](#voice-matching).
 4. **Scribe Identity Resolution** (`diarize.py`): Speaker diarization and identity mapping.
-5. **Zero-Shot Emotional & Contextual Inference** (`annotate.py`): Adds emotional and contextual annotations to the transcript.
-6. **Visual Summary Generation** (`visualize.py`): Generates visual timelines and summaries (e.g., HTML/CSS views).
+5. **Laughter and Highlights** (`annotate.py`): Scores the laughter after each line with MIT's AudioSet classifier (per-second scores go to `reactions.json`), then has an LLM read the transcript 2.5 minutes at a time and pick out highlights, each with a kind (funny, dramatic, surprising or roleplay), a 1-10 score and a reason, and what kind of scene each stretch is. Both go into `transcript_annotated.json`. It uses the pipeline's model settings like the other LLM steps; `--skip-llm` scores laughter only.
+6. **Visual Summary Generation** (`visualize.py`): Graphs laughter with the highlights marked, the pace of talk across the session's scenes (both averaged over 60 s), and speaking time per player.
 7. **LLM Context Mapping & Session Summary Synthesis** (`summarize.py`): AI-driven summary of the session, written from the transcript with speakers named, the campaign wiki's names and the previous session's summary. Each quote is then checked against the transcript: wrong timestamps and speakers are corrected, quotes that can't be found are removed, and `quote_check.json` in the session folder records what changed.
 8. **Librarian Automated Entity Tracking** (`update_wiki.py`): Updates the campaign wiki with new entities.
 9. **Wiki Markdown Retroactive Entity Linker** (`relink_wiki.py`): Cross-references and links entities across wiki markdowns.
-10. **Pydub Cinematic Audio Recap Splicing** (`recap.py`): Generates the final cinematic audio recap.
+10. **Pydub Cinematic Audio Recap Splicing** (`recap.py`): Cuts the audio recap from the highlights and the summary's quotes. The LLM ranks the candidate clips (the summary's quotes and up to 60 of the best highlights); clips are then taken in rank order, kept apart so they come from all through the session, until the target length (`-l`) is reached, and played in time order. Each clip keeps its whole moment, setup included, with 200 ms of padding either side and a little more when the table laughs.
 
 ### Transcription Memory and Recovery
 
