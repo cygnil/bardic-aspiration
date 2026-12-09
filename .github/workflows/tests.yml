@@ -1,0 +1,37 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/tests.yml
+
+      # ffmpeg makes a test recording for the transcription tests; rsync checks the
+      # publish filters (that test is skipped without it).
+      - name: Install system tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg rsync
+
+      # Only what the tests import. pyannote, WhisperX, the API client and the
+      # transformers models are stubbed or loaded lazily, so no model is downloaded.
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy matplotlib pydub
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Run the unit tests
+        run: python -m unittest discover -s tests -v
