@@ -186,6 +186,41 @@ class TranscriptionTests(unittest.TestCase):
         self.assertTrue(np.all(gated[2 * rate + margin:] == 0))
         self.assertEqual(len(gate(np.ones(100, dtype=np.float32), -45.0)), 100)
 
+    def test_speaker_limits_default_to_the_registry_players(self):
+        limits = self.namespace["speaker_limits"]
+        registry = {"players": [{"player_name": name} for name in ("Kit", "Saph", "Morgan")] + [{}]}
+        self.assertEqual(limits(registry), (None, 3))
+        self.assertEqual(limits(registry, max_speakers=5), (None, 5))       # guests
+        self.assertEqual(limits(registry, min_speakers=4), (4, 4))
+        self.assertEqual(limits({"entities": []}), (None, None))
+        with self.assertRaises(ValueError):
+            limits(registry, min_speakers=4, max_speakers=2)
+
+    def test_lines_split_where_the_speaker_changes(self):
+        split = self.namespace["split_by_speaker"]
+
+        def word(text, start, speaker=None):
+            entry = {"word": text, "start": start, "end": round(start + 0.3, 2)}
+            if speaker:
+                entry["speaker"] = speaker
+            return entry
+
+        segment = {"start": 10.0, "end": 13.2, "text": "Roll for initiative. Wait, what? Me too?", "speaker": "A",
+                   "db": -20.0, "clarity": 12.0,
+                   "words": [word("Roll", 10.0, "A"), word("for", 10.4, "A"), word("initiative.", 10.8, "A"),
+                             word("Wait,", 11.6, "B"), word("what?", 12.0, "B"), {"word": "2"},
+                             word("Me", 12.5, "B"), word("too?", 12.9, "B")]}
+        first, second = split(segment)
+        self.assertEqual((first["speaker"], first["text"], first["start"], first["end"]), ("A", "Roll for initiative.", 10.0, 11.1))
+        self.assertEqual((second["speaker"], second["text"], second["start"], second["end"]), ("B", "Wait, what? 2 Me too?", 11.6, 13.2))
+        self.assertEqual((second["db"], second["clarity"]), (-20.0, 12.0))     # the line's, kept on each piece
+
+        # A word or two at a turn boundary is diarization jitter: it stays with the line.
+        jitter = dict(segment, words=[word("So", 10.0, "B")] + [word(w, 10.4 + i * 0.4, "A") for i, w in enumerate("you open the door".split())])
+        (whole,) = split(jitter)
+        self.assertEqual((whole["speaker"], whole["text"]), ("A", segment["text"]))
+        self.assertEqual(split({"text": "no words", "speaker": "A"}), [{"text": "no words", "speaker": "A"}])
+
 
 if __name__ == "__main__":
     unittest.main()

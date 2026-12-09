@@ -116,6 +116,79 @@ def whisper_prompt(registry, wiki_names=(), budget=520):
         length += len(name) + 2
     return ", ".join(chosen)
 
+
+def speaker_limits(registry, min_speakers=None, max_speakers=None):
+    """The (fewest, most) speakers for diarization to find. Left open, pyannote sometimes finds more
+    speakers than were at the table (6 for netherdeep's 5 in five of its first 14 sessions), splitting
+    someone's voice into a near-empty extra label. So unless given, the most is the number of
+    players in the campaign registry, DM included; pass max_speakers for a session with guests. The
+    fewest stays open unless given, since players miss sessions."""
+    if max_speakers is None:
+        max_speakers = len([player for player in registry.get("players", []) if player.get("player_name")]) or None
+        if max_speakers is not None and min_speakers is not None:
+            max_speakers = max(max_speakers, min_speakers)
+    if min_speakers is not None and max_speakers is not None and min_speakers > max_speakers:
+        raise ValueError(f"min_speakers ({min_speakers}) is more than max_speakers ({max_speakers}).")
+    return min_speakers, max_speakers
+
+
+def split_by_speaker(segment, min_words=3, min_seconds=1.0):
+    """Splits a WhisperX segment where its words change speaker. Whisper's lines often run across a
+    change of speaker (a quarter of session 13's lines), and WhisperX labels the whole line with
+    whoever said most of it. A run of fewer than min_words words lasting under min_seconds is taken
+    as diarization jitter at a turn boundary and joins its longer neighbour. Cuts can still land a
+    word early or late. Words WhisperX couldn't align (numbers, symbols) have no speaker and stay
+    with the words before them. Each piece keeps the segment's other fields (db, clarity), which
+    describe the whole line."""
+    words = segment.get("words") or []
+    if len({word["speaker"] for word in words if word.get("speaker") is not None}) < 2:
+        return [segment]
+    speaker = next(word["speaker"] for word in words if word.get("speaker") is not None)
+    runs = []
+    for word in words:
+        speaker = word.get("speaker", speaker) or speaker
+        if runs and runs[-1][0] == speaker:
+            runs[-1][1].append(word)
+        else:
+            runs.append([speaker, [word]])
+
+    def short(run):
+        timed = [word for word in run[1] if "start" in word and "end" in word]
+        seconds = timed[-1]["end"] - timed[0]["start"] if timed else 0.0
+        return len(run[1]) < min_words and seconds < min_seconds
+
+    while len(runs) > 1:
+        candidates = [index for index, run in enumerate(runs) if short(run)]
+        if not candidates:
+            break
+        index = min(candidates, key=lambda position: len(runs[position][1]))
+        neighbours = [position for position in (index - 1, index + 1) if 0 <= position < len(runs)]
+        target = max(neighbours, key=lambda position: len(runs[position][1]))
+        if target < index:
+            runs[target][1].extend(runs[index][1])
+        else:
+            runs[target][1][:0] = runs[index][1]
+        del runs[index]
+        merged = []
+        for run in runs:
+            if merged and merged[-1][0] == run[0]:
+                merged[-1][1].extend(run[1])
+            else:
+                merged.append(run)
+        runs = merged
+    if len(runs) == 1:
+        return [dict(segment, speaker=runs[0][0])]
+
+    pieces = []
+    for speaker, run_words in runs:
+        starts = [word["start"] for word in run_words if "start" in word]
+        ends = [word["end"] for word in run_words if "end" in word]
+        pieces.append(dict(segment, speaker=speaker, words=run_words,
+                           text=" ".join(str(word.get("word", "")).strip() for word in run_words),
+                           start=starts[0] if starts else segment.get("start", 0.0),
+                           end=ends[-1] if ends else segment.get("end", 0.0)))
+    return pieces
+
 def get_audio_duration(audio_array):
     """Calculates the duration of the whisperx audio array (sampled at 16000Hz)."""
     # whisperx.load_audio resamples to 16000Hz by default, shape is (samples,)
@@ -377,7 +450,8 @@ def transcribe_and_align(audio_path, device, compute_type, checkpoint_dir,
 
 
 def process_pipeline(input_path, campaign_name, session_num, db_threshold=-45.0, force_overwrite=False, extra_info=None, dedup=False,
-                     batch_size=1, compute_type=None, model_name="large-v3", window_seconds=300, resume=False, device=None):
+                     batch_size=1, compute_type=None, model_name="large-v3", window_seconds=300, resume=False, device=None,
+                     min_speakers=None, max_speakers=None):
     if batch_size < 1 or not math.isfinite(window_seconds) or window_seconds <= 4:
         raise ValueError("batch_size must be positive and window_seconds must be greater than 4.")
     total_start_time = time.time()
@@ -421,6 +495,9 @@ def process_pipeline(input_path, campaign_name, session_num, db_threshold=-45.0,
     REGISTRY = load_campaign_registry(campaign_dir)
     HOTWORDS = whisper_prompt(REGISTRY, wiki_names(campaign_name))
     print(f"⚡ Whisper prompt: {HOTWORDS}")
+    min_speakers, max_speakers = speaker_limits(REGISTRY, min_speakers, max_speakers)
+    embeddings_path = os.path.join(target_dir, "speaker_embeddings.json")
+    speaker_embeddings = None
 
     # Ensure the input files are accessible and valid before spending time loading whisper
     def is_valid_audio(file_path):
@@ -547,36 +624,43 @@ def process_pipeline(input_path, campaign_name, session_num, db_threshold=-45.0,
         spinner_thread = threading.Thread(target=animate_spinner, args=(stop_diarize, "Running PyAnnote speaker diarization (Voice tracking)..."))
         spinner_thread.start()
             
+        # Embeddings: each speaker's average voice, for match_speakers.py
+        diarize_options = {"min_speakers": min_speakers, "max_speakers": max_speakers, "return_embeddings": True}
         diarize_model = None
         try:
             audio_data = whisperx.load_audio(input_path)
             try:
                 diarize_model = DiarizationPipeline(token=HF_TOKEN, device=device)
-                diarize_segments = diarize_model(audio_data)
+                diarization = diarize_model(audio_data, **diarize_options)
             except RuntimeError as error:
                 if device != "cuda" or not is_out_of_memory(error):
                     raise
-                diarize_segments = None
-            if diarize_segments is None:
+                diarization = None
+            if diarization is None:
                 print("Diarization exhausted GPU memory; retrying on CPU.")
                 diarize_model = None
                 clear_gpu_memory()
                 diarize_model = DiarizationPipeline(token=HF_TOKEN, device="cpu")
-                diarize_segments = diarize_model(audio_data)
+                diarization = diarize_model(audio_data, **diarize_options)
         finally:
             stop_diarize.set()
             spinner_thread.join()
             del diarize_model
             clear_gpu_memory()
         del audio_data
-        print(f"⚠️ Diarization complete. ({time.time() - diarize_model_start_time:.2f}s)")
-            
+        diarize_segments, speaker_embeddings = diarization
+        found = diarize_segments["speaker"].nunique() if len(diarize_segments) else 0
+        limit = f" (at most {max_speakers}; use --max-speakers for guests)" if max_speakers else ""
+        print(f"⚠️ Diarization complete: {found} speakers{limit}. ({time.time() - diarize_model_start_time:.2f}s)")
+
         print("⚡ Correlating vocal tracks to script layers...")
         dummy_result = {"segments": segments}
         final_result = whisperx.assign_word_speakers(diarize_segments, dummy_result)
-            
+        lines = [piece for seg in final_result["segments"] for piece in split_by_speaker(seg)]
+        print(f"⚡ Split {len(lines) - len(final_result['segments'])} lines where the speaker changes mid-line.")
+
         processed_transcript = []
-        for seg in final_result["segments"]:
+        for seg in lines:
             words = seg.get("words", [])
             avg_confidence = 0.0
             if words:
@@ -644,6 +728,16 @@ def process_pipeline(input_path, campaign_name, session_num, db_threshold=-45.0,
     with open(os.path.join(target_dir, "transcript_words.json"), "w", encoding="utf-8") as f:
         json.dump({"session_file": os.path.abspath(input_path), "words": words}, f, ensure_ascii=False)
 
+    # Each diarized speaker's average voice, for match_speakers.py. community-1 embeds voices with the
+    # same wespeaker model match_speakers.py uses, so these compare directly with reference voices.
+    voices = {speaker: [round(float(value), 6) for value in vector]
+              for speaker, vector in (speaker_embeddings or {}).items() if vector is not None and any(vector)}
+    if voices:
+        with open(embeddings_path, "w", encoding="utf-8") as f:
+            json.dump({"model": "pyannote/wespeaker-voxceleb-resnet34-LM", "embeddings": voices}, f)
+    elif os.path.exists(embeddings_path):
+        os.remove(embeddings_path)      # left by an earlier run; its labels don't match this transcript
+
     # Finally, write the updated session_info to preserve length
     with open(session_info_path, "w", encoding="utf-8") as f:
         json.dump(session_info, f, indent=4)
@@ -667,6 +761,8 @@ if __name__ == "__main__":
     parser.add_argument("--window-seconds", type=float, default=300, help="Checkpoint window duration, greater than 4 seconds (default: 300).")
     parser.add_argument("--resume", action="store_true", help="Reuse compatible transcription/alignment checkpoints in an existing session.")
     parser.add_argument("--device", choices=["cuda", "cpu"], help="Inference device (default: CUDA when available).")
+    parser.add_argument("--max-speakers", type=int, help="Most speakers to find in a single recording (default: the number of players in the campaign registry). Raise it for guests.")
+    parser.add_argument("--min-speakers", type=int, help="Fewest speakers to find in a single recording (default: no minimum).")
     from utils import apply_defaults
     apply_defaults(parser, 'transcribe.py')
     args = parser.parse_args()
@@ -674,6 +770,11 @@ if __name__ == "__main__":
         parser.error("--batch-size must be at least 1")
     if not math.isfinite(args.window_seconds) or args.window_seconds <= 4:
         parser.error("--window-seconds must be finite and greater than 4")
+    for flag, value in (("--min-speakers", args.min_speakers), ("--max-speakers", args.max_speakers)):
+        if value is not None and value < 1:
+            parser.error(f"{flag} must be at least 1")
+    if args.min_speakers and args.max_speakers and args.min_speakers > args.max_speakers:
+        parser.error("--min-speakers can't be more than --max-speakers")
     
     input_path = args.input_path
     
@@ -738,4 +839,5 @@ if __name__ == "__main__":
     process_pipeline(input_path, args.campaign_name, args.session_num, args.db_threshold, args.force,
                      getattr(args, "details", None), args.dedup, batch_size=args.batch_size,
                      compute_type=args.compute_type, model_name=args.model, window_seconds=args.window_seconds,
-                     resume=args.resume, device=args.device)
+                     resume=args.resume, device=args.device, min_speakers=args.min_speakers,
+                     max_speakers=args.max_speakers)

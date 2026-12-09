@@ -157,9 +157,12 @@ if __name__ == "__main__":
         title = questionary.text("Session Title:").ask()
         date_played = questionary.text("Date Played (YYYY-MM-DD) [Optional]:").ask()
         media_url = questionary.text("Archived URL link back to original stream (for front-end linking) [Optional]:").ask()
-        
-        # Fire transcription 
+        max_speakers = questionary.text("How many people spoke, DM and guests included? (Enter for the number of players in the campaign registry)").ask()
+
+        # Fire transcription
         transcribe_cmd = [ENV_PYTHON, "bin/transcribe.py", media_input, campaign, str(session)]
+        if max_speakers and max_speakers.strip().isdigit() and int(max_speakers) > 0:
+            transcribe_cmd.extend(["--max-speakers", max_speakers.strip()])
         run_command(transcribe_cmd, "WhisperX Transcription Processing")
         fire_hook("post_transcribe", campaign, session)
         
@@ -245,12 +248,25 @@ if __name__ == "__main__":
         with open(transcript_path, "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=4, ensure_ascii=False)
             
+        # Update the annotated copy's map only: writing the manifest over it would drop its annotations
         annotated_path = os.path.join(target_dir, "transcript_annotated.json")
-        with open(annotated_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=4, ensure_ascii=False)
-            
+        if os.path.exists(annotated_path):
+            with open(annotated_path, "r", encoding="utf-8") as f:
+                annotated = json.load(f)
+            annotated["speaker_identities"] = speaker_identities
+            with open(annotated_path, "w", encoding="utf-8") as f:
+                json.dump(annotated, f, indent=4, ensure_ascii=False)
+
         print("\n✅ Identity Map successfully baked into transcript.json (and transcript_annotated)!")
-        
+
+        print("\nSpeaker map for this session:")
+        for speaker_id, name in sorted(speaker_identities.items()):
+            print(f"   {speaker_id} -> {name}")
+        if questionary.confirm("Is every name above right? If so, their voices are saved to help match speakers in later sessions.", default=False).ask():
+            # Optional, so a failure here doesn't stop the pipeline
+            if subprocess.run([ENV_PYTHON, "bin/match_speakers.py", campaign, str(session), "--confirm"]).returncode:
+                print("⚠️ Couldn't save the voices; carrying on.")
+
         # If they manually annotated, we should probably skip the AI Diarizer step.
         skip_diarize = True
     else:

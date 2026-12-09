@@ -122,6 +122,7 @@ if __name__ == "__main__":
     parser.add_argument("--skip", nargs="+", type=int, default=[], help="List of step numbers to skip (1-10).")
     parser.add_argument("--info", type=str, help="Optional raw JSON string of extra session metadata to inject.")
     parser.add_argument("-t", "--match-threshold", type=float, default=0.55, help="Match confidence threshold for biometric matching (default: 0.55)")
+    parser.add_argument("--max-speakers", type=int, help="Most speakers in the recording, DM and guests included (default: the number of players in the campaign registry).")
     from utils import apply_defaults
     # Flags typed on the command line, before apply_defaults adds those from defaults.json
     explicit = {token.split("=", 1)[0] for token in sys.argv[1:] if token.startswith("-")}
@@ -147,6 +148,8 @@ if __name__ == "__main__":
     # --- STEP 1: TRANSCRIBE ---
     if 1 not in args.skip:
         transcribe_cmd = [ENV_PYTHON, "bin/transcribe.py", args.input, campaign, str(session_num), "-f"]
+        if args.max_speakers:
+            transcribe_cmd.extend(["--max-speakers", str(args.max_speakers)])
         if args.info:
             transcribe_cmd.extend(["--details", args.info])
         run_command(transcribe_cmd, "WhisperX Audio Transcription")
