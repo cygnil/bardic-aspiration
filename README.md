@@ -150,14 +150,15 @@ python bin/run_pipeline.py /path/to/session.mp3 my_campaign 1 -l 90 --model qwen
 - `--skip`: List of step numbers to skip (1-10) (optional, e.g. `--skip 1 3`)
 - `--info`: Optional raw JSON string of extra session metadata to inject (optional)
 - `-t`, `--match-threshold`: Match confidence threshold for biometric matching (optional, default: 0.55)
+- `--max-speakers`: Most speakers in the recording, DM and guests included (optional, default: the number of players in the campaign registry)
 
 ### Pipeline Steps (For `--skip`)
 
 The pipeline consists of the following 10 steps. You can pass these numbers to the `--skip` argument to bypass specific stages (e.g., `--skip 1 2 3`):
 
-1. **WhisperX Audio Transcription** (`transcribe.py`): Speech-to-text transcription with alignment. Whisper is primed with the players' and characters' names, then names from the campaign wiki (from the latest sessions first) and the registry, as many as fit in its prompt.
-2. **Speaker Reference Sample Extraction** (`extract_samples.py`): Extracts audio samples for each detected speaker.
-3. **Pre-Diarization Voice Biometric Mapping** (`match_speakers.py`): Uses PyAnnote voice embeddings to cross-reference extracted samples against actual `.mp3` character profiles located in `campaigns/<campaign>/reference_audio/` and silently resolves their identity mapped dictionary automatically.
+1. **WhisperX Audio Transcription** (`transcribe.py`): Speech-to-text transcription with alignment. Whisper is primed with the players' and characters' names, then names from the campaign wiki (from the latest sessions first) and the registry, as many as fit in its prompt. Diarization looks for at most as many speakers as the registry has players (pass `--max-speakers` when guests join), lines are split where the speaker changes mid-line, and each speaker's average voice is saved to `speaker_embeddings.json`.
+2. **Speaker Reference Sample Extraction** (`extract_samples.py`): Writes about 30 s of each speaker to `samples/<speaker>.mp3`, for listening: clean 2-8 s lines with no one else speaking.
+3. **Pre-Diarization Voice Biometric Mapping** (`match_speakers.py`): Compares each speaker's voice with the recordings in `campaigns/<campaign>/reference_audio/` (one file per player, named after them) and with voices saved from confirmed sessions. A speaker is only named when the best voice is close enough (`-t`, default 0.55) and clearly ahead of the next (`--margin`, default 0.1). See [Voice matching](#voice-matching).
 4. **Scribe Identity Resolution** (`diarize.py`): Speaker diarization and identity mapping.
 5. **Zero-Shot Emotional & Contextual Inference** (`annotate.py`): Adds emotional and contextual annotations to the transcript.
 6. **Visual Summary Generation** (`visualize.py`): Generates visual timelines and summaries (e.g., HTML/CSS views).
@@ -186,12 +187,32 @@ also retry on CPU. CPU processing can be substantially slower. Diarization still
 loads the full recording into system RAM to preserve session-wide speaker identities.
 
 Optional transcription controls: `--batch-size 4`, `--compute-type float16`,
-`--model medium`, `--window-seconds 120`, and `--device cpu`. These flags apply to
+`--model medium`, `--window-seconds 120`, `--device cpu`, and `--max-speakers 6` or
+`--min-speakers 4` for diarization. These flags apply to
 direct invocations of the transcription script. `--resume` reuses compatible
 checkpoints, including across device or precision changes; changing the source
 file, model, noise threshold, campaign hotwords, or window size starts fresh work.
 Without `--resume`, checkpoints are regenerated; `--force` permits replacing an
 existing session. Final transcript output remains unchanged in structure.
+
+### Voice matching
+
+`match_speakers.py` names a session's speakers by voice. It compares each speaker's
+average voice (from `speaker_embeddings.json`, or for sessions transcribed before it
+existed, from their cleanest 2-8 s lines) with each player's known voice: their
+recording in `reference_audio/`, averaged with the voices saved from sessions you
+have confirmed.
+
+Confirming sessions makes matching more reliable, since those voices come from your
+own table's microphone. Once a session's `speaker_identities` are right (the wizard
+asks after you name speakers by ear), save its voices with:
+
+```bash
+python bin/match_speakers.py netherdeep 14 --confirm
+```
+
+This writes them to `reference_audio/voices.json`; confirming a session again replaces
+its voices. `--dry-run` prints the matches and scores without saving them.
 
 Run the focused regression checks with `python -m unittest discover -s tests -v`
 in the project environment (requires NumPy and FFmpeg, but no models or GPU).
