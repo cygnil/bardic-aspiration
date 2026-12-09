@@ -10,6 +10,7 @@ setup, padded by 200 ms either side, plus 1.5 s when the table laughs after it."
 import argparse
 import json
 import os
+import subprocess
 import sys
 
 import numpy as np
@@ -133,6 +134,37 @@ def fill(order, clips, target, gap=0.0):
     return sorted(chosen, key=lambda index: clips[index]["start"])
 
 
+def recording_format(path):
+    """(sample rate, channels) of a recording's first audio stream."""
+    result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                             "stream=sample_rate,channels", "-of", "json", path], capture_output=True, text=True, check=True)
+    stream = json.loads(result.stdout)["streams"][0]
+    return int(stream["sample_rate"]), int(stream["channels"])
+
+
+def load_clip(path, start, end, rate, channels, lead=0.5):
+    """The stretch of a recording from `start` to `end` seconds, decoded on its own: ffmpeg seeks
+    straight to it (exact for the pipeline's constant-bitrate MP3s) instead of decoding the hours
+    before it, so a recap never holds the whole session in memory. It seeks `lead` seconds early and
+    drops them, because an MP3 decoder's first frames after a seek come out slightly different."""
+    lead = min(lead, start)
+    result = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start - lead:.3f}", "-i", path,
+                             "-ss", f"{lead:.3f}", "-t", f"{end - start:.3f}",
+                             "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(rate), "-ac", str(channels), "-"],
+                            capture_output=True, check=True)
+    return AudioSegment(data=result.stdout, sample_width=2, frame_rate=rate, channels=channels)
+
+
+def splice(path, spans, crossfade=CROSSFADE_DURATION):
+    """The (start, end) stretches of a recording, in the order given, joined with short crossfades."""
+    rate, channels = recording_format(path)
+    mix = AudioSegment.empty()
+    for start, end in spans:
+        clip = load_clip(path, start, end, rate, channels)
+        mix = mix.append(clip, crossfade=min(crossfade, len(clip) // 3, len(mix))) if len(mix) else clip
+    return mix
+
+
 def clip_text(clip, segments, label, limit=400):
     text = " / ".join(f"{label(segments[index].get('speaker'))}: {segments[index].get('text', '').strip()}"
                       for index in range(clip["first_line"], clip["last_line"] + 1))
@@ -253,20 +285,12 @@ if __name__ == "__main__":
     ranking = rank_clips(client, args.model, clips, segments, label, summary_text, next_session_text, args.length)
     chosen = fill(ranking, clips, args.length, spacing(clips, args.length, segment_times(segments[-1])[1]))
 
-    print(f"📂 Loading master audio asset into memory: {audio_path}")
-    full_audio = AudioSegment.from_file(audio_path)
-    recap_mix = AudioSegment.empty()
-
-    print(f"✂️ Splicing {len(chosen)} clips together with crossfades...")
+    print(f"✂️ Splicing {len(chosen)} clips from {audio_path} together with crossfades...")
     for index in chosen:
         clip_meta = clips[index]
-        clip = full_audio[int(clip_meta["start"] * 1000):int(clip_meta["end"] * 1000)]
         print(f"   ↳ [{format_timestamp(clip_meta['start'])}] {clip_meta['duration']}s {clip_meta['kind']}: "
               f"{clip_meta['reason'] or clip_text(clip_meta, segments, label, 80)}")
-        if len(recap_mix) > 0:
-            recap_mix = recap_mix.append(clip, crossfade=min(CROSSFADE_DURATION, len(clip) // 3))
-        else:
-            recap_mix = clip
+    recap_mix = splice(audio_path, [(clips[index]["start"], clips[index]["end"]) for index in chosen])
 
     print(f"💾 Exporting finalized compilation mix track out...")
     recap_mix.export(output_path, format="mp3", bitrate="192k")

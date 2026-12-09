@@ -3,10 +3,13 @@ averages, and llm_json's requests."""
 import importlib
 import json
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest import mock
+import wave
 
 import numpy as np
 
@@ -108,7 +111,6 @@ class AnnotateTests(unittest.TestCase):
 
     def test_saved_laughter_is_reused_for_the_same_recording(self):
         import os
-        import tempfile
         with tempfile.TemporaryDirectory() as folder:
             audio, reactions = os.path.join(folder, "session.mp3"), os.path.join(folder, "reactions.json")
             Path(audio).write_bytes(b"0" * 100)
@@ -215,6 +217,27 @@ class RecapTests(unittest.TestCase):
         self.assertEqual(request["response_format"]["type"], "json_schema")
         client = FakeClient(["not json"])
         self.assertEqual(self.recap.rank_clips(client, "m", clips, self.lines, str, "", "", 90), [0, 2, 1])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_splice_cuts_each_clip_from_the_recording(self):
+        rate = 8000
+        samples = (np.arange(rate * 6) // 2 - 12000).astype("<i2")   # a ramp: every position is recognisable
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "session.wav")
+            with wave.open(path, "wb") as recording:
+                recording.setnchannels(1)
+                recording.setsampwidth(2)
+                recording.setframerate(rate)
+                recording.writeframes(samples.tobytes())
+            self.assertEqual(self.recap.recording_format(path), (rate, 1))
+            clip = self.recap.load_clip(path, 2.0, 3.5, rate, 1)
+            self.assertEqual(len(clip), 1500)
+            np.testing.assert_array_equal(np.frombuffer(clip.raw_data, "<i2"), samples[2 * rate:int(3.5 * rate)])
+            mix = self.recap.splice(path, [(4.0, 5.0), (1.0, 2.0)])   # in the order given, 50 ms crossfade
+            self.assertEqual(len(mix), 1950)
+            mixed = np.frombuffer(mix.raw_data, "<i2")
+            np.testing.assert_array_equal(mixed[:int(0.9 * rate)], samples[4 * rate:int(4.9 * rate)])
+            np.testing.assert_array_equal(mixed[-int(0.9 * rate):], samples[int(1.1 * rate):2 * rate])
 
     def test_fallback_offers_laughed_at_lines(self):
         clips = self.recap.fallback_candidates(self.lines, count=1)
