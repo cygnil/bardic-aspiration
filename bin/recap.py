@@ -10,6 +10,7 @@ setup, padded by 200 ms either side, plus 1.5 s when the table laughs after it."
 import argparse
 import json
 import os
+import subprocess
 import sys
 
 import numpy as np
@@ -133,6 +134,47 @@ def fill(order, clips, target, gap=0.0):
     return sorted(chosen, key=lambda index: clips[index]["start"])
 
 
+def media_tool(command):
+    """The output of an ffmpeg or ffprobe command, or a RuntimeError carrying the tool's own error message."""
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode:
+        message = result.stderr.decode(errors="replace").strip() or f"exit status {result.returncode}"
+        raise RuntimeError(f"{command[0]}: {message}")
+    return result.stdout
+
+
+def recording_format(path):
+    """(sample rate, channels) of a recording's first audio stream."""
+    streams = json.loads(media_tool(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                                     "stream=sample_rate,channels", "-of", "json", path])).get("streams")
+    if not streams:
+        raise RuntimeError(f"{path} has no audio stream")
+    return int(streams[0]["sample_rate"]), int(streams[0]["channels"])
+
+
+def load_clip(path, start, end, rate, channels, lead=0.5):
+    """The stretch of a recording from `start` to `end` seconds, decoded on its own: ffmpeg seeks
+    straight to it instead of decoding the hours before it, so a recap never holds the whole session
+    in memory. The samples match a full decode, in constant- and variable-bitrate MP3s alike. It
+    seeks `lead` seconds early and drops them, because an MP3 decoder's first frames after a seek
+    come out slightly different."""
+    lead = min(lead, start)
+    data = media_tool(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start - lead:.3f}", "-i", path,
+                       "-ss", f"{lead:.3f}", "-t", f"{end - start:.3f}",
+                       "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(rate), "-ac", str(channels), "-"])
+    return AudioSegment(data=data, sample_width=2, frame_rate=rate, channels=channels)
+
+
+def splice(path, spans, crossfade=CROSSFADE_DURATION):
+    """The (start, end) stretches of a recording, in the order given, joined with short crossfades."""
+    rate, channels = recording_format(path)
+    mix = AudioSegment.empty()
+    for start, end in spans:
+        clip = load_clip(path, start, end, rate, channels)
+        mix = mix.append(clip, crossfade=min(crossfade, len(clip) // 3, len(mix))) if len(mix) else clip
+    return mix
+
+
 def clip_text(clip, segments, label, limit=400):
     text = " / ".join(f"{label(segments[index].get('speaker'))}: {segments[index].get('text', '').strip()}"
                       for index in range(clip["first_line"], clip["last_line"] + 1))
@@ -218,6 +260,10 @@ if __name__ == "__main__":
         else:
             print(f"❌ Error: Master audio file '{audio_path}' not found on disk.")
             sys.exit(1)
+    if os.path.isdir(audio_path):
+        # transcribe.py records the folder when a session was transcribed from separate tracks
+        print(f"❌ Error: '{audio_path}' is a folder of separate tracks. Mix them into one recording and pass it with -a.")
+        sys.exit(1)
 
     summary_text = ""
     if os.path.exists(summary_path):
@@ -253,20 +299,16 @@ if __name__ == "__main__":
     ranking = rank_clips(client, args.model, clips, segments, label, summary_text, next_session_text, args.length)
     chosen = fill(ranking, clips, args.length, spacing(clips, args.length, segment_times(segments[-1])[1]))
 
-    print(f"📂 Loading master audio asset into memory: {audio_path}")
-    full_audio = AudioSegment.from_file(audio_path)
-    recap_mix = AudioSegment.empty()
-
-    print(f"✂️ Splicing {len(chosen)} clips together with crossfades...")
+    print(f"✂️ Splicing {len(chosen)} clips from {audio_path} together with crossfades...")
     for index in chosen:
         clip_meta = clips[index]
-        clip = full_audio[int(clip_meta["start"] * 1000):int(clip_meta["end"] * 1000)]
         print(f"   ↳ [{format_timestamp(clip_meta['start'])}] {clip_meta['duration']}s {clip_meta['kind']}: "
               f"{clip_meta['reason'] or clip_text(clip_meta, segments, label, 80)}")
-        if len(recap_mix) > 0:
-            recap_mix = recap_mix.append(clip, crossfade=min(CROSSFADE_DURATION, len(clip) // 3))
-        else:
-            recap_mix = clip
+    try:
+        recap_mix = splice(audio_path, [(clips[index]["start"], clips[index]["end"]) for index in chosen])
+    except RuntimeError as e:
+        print(f"❌ Error: Couldn't cut clips from '{audio_path}': {e}")
+        sys.exit(1)
 
     print(f"💾 Exporting finalized compilation mix track out...")
     recap_mix.export(output_path, format="mp3", bitrate="192k")
