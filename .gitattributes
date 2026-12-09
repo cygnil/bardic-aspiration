@@ -1,0 +1,3 @@
+# Check text files out with LF everywhere, even with Windows git's core.autocrlf=true: the
+# scripts run in WSL, where a CRLF breaks their #! lines and turns every file into a diff.
+* text=auto eol=lf
