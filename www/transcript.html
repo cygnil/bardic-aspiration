@@ -161,8 +161,16 @@
                     }
                     const spkColor = colorMap[speaker];
                     
-                    const metrics = seg.transcription_metrics;
-                    
+                    // Line times and level: on the line itself since the 2026-12-08 format, inside
+                    // transcription_metrics before it. Take either, the line's own first.
+                    const tm = seg.transcription_metrics;
+                    const metrics = (tm || seg.start !== undefined) ? {
+                        ...(tm || {}),
+                        start: seg.start ?? tm?.start,
+                        end: seg.end ?? tm?.end,
+                        db: seg.db ?? tm?.db,
+                    } : null;
+
                     let timestampHtml = '';
                     let annotationsHtml = '';
                     
@@ -175,12 +183,13 @@
                         }
 
                         // Build Metric Tooltip Body (Confidence, dB, Clarity, Annotations etc)
-                        let tooltipGrid = `<div class="metrics-grid">
-                            <div class="metric-row"><span class="metric-label">Start Time:</span><span class="metric-val">${metrics.start}s</span></div>
-                            <div class="metric-row"><span class="metric-label">End Time:</span><span class="metric-val">${metrics.end}s</span></div>
-                            <div class="metric-row"><span class="metric-label">Confidence:</span><span class="metric-val">${(metrics.confidence * 100).toFixed(1)}%</span></div>
-                            <div class="metric-row"><span class="metric-label">Peak Volume:</span><span class="metric-val">${metrics.db} dB</span></div>
-                            <div class="metric-row"><span class="metric-label">Clarity SNR:</span><span class="metric-val">${metrics.clarity} dB</span></div>`;
+                        const row = (label, val) => `<div class="metric-row"><span class="metric-label">${label}:</span><span class="metric-val">${val}</span></div>`;
+                        let tooltipGrid = `<div class="metrics-grid">`;
+                        if (metrics.start !== undefined) tooltipGrid += row('Start Time', `${metrics.start}s`);
+                        if (metrics.end !== undefined) tooltipGrid += row('End Time', `${metrics.end}s`);
+                        if (metrics.confidence !== undefined) tooltipGrid += row('Confidence', `${(metrics.confidence * 100).toFixed(1)}%`);
+                        if (metrics.db !== undefined) tooltipGrid += row('Peak Volume', `${metrics.db} dB`);
+                        if (metrics.clarity !== undefined) tooltipGrid += row('Clarity SNR', `${metrics.clarity} dB`);
                             
                         if (seg.meta_metrics) {
                             if (seg.meta_metrics.laughter !== undefined) tooltipGrid += `<div class="metric-row"><span class="metric-label">Laughter After:</span><span class="metric-val">${Math.round(seg.meta_metrics.laughter * 100)}%</span></div>`;
