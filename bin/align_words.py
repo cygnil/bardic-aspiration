@@ -29,8 +29,10 @@ def align_lines(transcript, audio, device):
     model, metadata = whisperx.load_align_model(language_code="en", device=device)
     segments, failed = [], 0
     for line in tqdm(transcript, desc="Aligning lines", unit="line"):
+        # A line's times are on the line itself since the 2026-12-08 format, in transcription_metrics before
         times = line.get("transcription_metrics", {})
-        piece = {"start": times.get("start", 0.0), "end": times.get("end", 0.0), "text": line.get("text", "")}
+        piece = {"start": line.get("start", times.get("start", 0.0)), "end": line.get("end", times.get("end", 0.0)),
+                 "text": line.get("text", "")}
         words = []
         if piece["text"].strip() and piece["end"] > piece["start"]:
             try:
